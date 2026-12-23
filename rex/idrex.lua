@@ -47,14 +47,15 @@ done
 -- (local OR remote) without leaking client Mac paths.
 local launch_script = [[
 bin="$1"; shift
-log_mode="$1"; shift
+log_path="$1"; shift
 wad_arg="$1"; shift
 
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/idrex"
 [ -d "$data_dir" ] && cd "$data_dir"
 
-if [ "$log_mode" = "1" ]; then
-  exec 2> /tmp/idrex.log
+if [ -n "$log_path" ]; then
+  : > "$log_path"
+  exec 2> "$log_path"
 fi
 
 resolved_wad=""
@@ -138,11 +139,11 @@ local function probe_session_host(bin_name)
   return info
 end
 
-local function make_launch_command(bin_name, log_mode, wad_arg, extra_args)
+local function make_launch_command(bin_name, log_path, wad_arg, extra_args)
   local cmd = {
     "/bin/sh", "-c", launch_script, "_",
     bin_name,
-    log_mode and "1" or "0",
+    log_path or "",
     wad_arg or "",
   }
   if extra_args then
@@ -151,6 +152,16 @@ local function make_launch_command(bin_name, log_mode, wad_arg, extra_args)
     end
   end
   return cmd
+end
+
+local function make_log_block(log_path)
+  return rex.layout.block{
+    flavor  = "com.superlogical.terminal.shell",
+    options = {
+      shell   = "none",
+      command = { "/bin/sh", "-c", 'touch "$1" && exec tail -n +1 -F "$1"', "_", log_path },
+    },
+  }
 end
 
 rex.action{
@@ -198,24 +209,18 @@ rex.action{
       table.insert(extra, tostring(args.fps))
     end
 
+    local log_path = args.logs and "/tmp/idrex.log" or ""
     local game_block = rex.layout.block{
       flavor  = "com.superlogical.terminal.shell",
       options = {
         shell   = "none",
-        command = make_launch_command("idrex", args.logs == true, wad, extra),
+        command = make_launch_command("idrex", log_path, wad, extra),
       },
     }
 
     local layout
     if args.logs then
-      local log_block = rex.layout.block{
-        flavor  = "com.superlogical.terminal.shell",
-        options = {
-          shell   = "none",
-          command = { "tail", "-F", "/tmp/idrex.log" },
-        },
-      }
-      layout = rex.layout.horizontal(0.75, game_block, log_block)
+      layout = rex.layout.horizontal(0.75, game_block, make_log_block(log_path))
     else
       layout = game_block
     end
@@ -231,20 +236,45 @@ rex.action{
 rex.action{
   name        = "idrex_bench",
   title       = "iDRex: Graphics & Input Benchmark",
-  description = "Run rex_gfx_bench in a new window on the target host",
+  description = "Run rex_gfx_bench with a live stats & key-event split pane",
   category    = "iDRex",
-  keywords    = "doom kitty benchmark idrex",
+  keywords    = "doom kitty benchmark stats idrex",
+  args        = {
+    burst     = "integer?",
+    fps       = "integer?",
+    halfblock = "boolean?",
+    no_zlib   = "boolean?",
+  },
   run = function(ctx, args)
+    local extra = {}
+    if args.burst ~= nil then
+      table.insert(extra, "--burst")
+      table.insert(extra, tostring(args.burst))
+    end
+    if args.fps ~= nil then
+      table.insert(extra, "--fps")
+      table.insert(extra, tostring(args.fps))
+    end
+    if args.halfblock then
+      table.insert(extra, "--halfblock")
+    end
+    if args.no_zlib then
+      table.insert(extra, "--no-zlib")
+    end
+
+    local log_path = "/tmp/idrex_bench.log"
+    local bench_block = rex.layout.block{
+      flavor  = "com.superlogical.terminal.shell",
+      options = {
+        shell   = "none",
+        command = make_launch_command("rex_gfx_bench", log_path, nil, extra),
+      },
+    }
+
     rex.session.new_window{
       window_label = "iDRex Bench",
       focus        = true,
-      layout       = rex.layout.block{
-        flavor  = "com.superlogical.terminal.shell",
-        options = {
-          shell   = "none",
-          command = make_launch_command("rex_gfx_bench", false, nil, nil),
-        },
-      },
+      layout       = rex.layout.horizontal(0.68, bench_block, make_log_block(log_path)),
     }
   end,
 }
