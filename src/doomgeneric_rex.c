@@ -23,7 +23,6 @@ static kitty_gfx_renderer_t *g_gfx = NULL;
 static uint64_t g_start_ms = 0;
 static uint64_t g_last_log_ms = 0;
 static uint64_t g_next_frame_ms = 0;
-static uint64_t g_prev_sent = 0;
 static double g_last_fps = 0.0;
 
 static void emit_doom_status(double fps) {
@@ -137,26 +136,30 @@ void DG_DrawFrame(void) {
     }
 
     if (now - g_last_log_ms >= 1000) {
-        kitty_gfx_stats_t st = kitty_gfx_get_stats(g_gfx);
-        uint64_t df = st.frames_sent - g_prev_sent;
-        g_prev_sent = st.frames_sent;
-        g_last_fps = (double)df * 1000.0 / (double)(now - g_last_log_ms);
+        kitty_gfx_interval_t iv = kitty_gfx_take_interval(g_gfx);
+        double dt_s = (double)(now - g_last_log_ms) / 1000.0;
+        if (dt_s <= 0.0) dt_s = 1.0;
+        g_last_fps = (double)iv.sent / dt_s;
         g_last_log_ms = now;
 
         if (rex_tty_log_enabled()) {
+            double avg_wire_kb = iv.sent ? ((double)iv.wire_bytes / (double)iv.sent / 1024.0) : 0.0;
+            double rate_kbs = ((double)iv.wire_bytes / dt_s) / 1024.0;
+            double avg_enc_ms = iv.sent ? ((double)iv.encode_us / (double)iv.sent / 1000.0) : 0.0;
+            double avg_wr_ms = iv.sent ? ((double)iv.write_us / (double)iv.sent / 1000.0) : 0.0;
+            double max_ms = (double)iv.max_frame_us / 1000.0;
             fprintf(
                 stderr,
-                "[idrex] fps=%.1f sent=%llu skip=%llu drop=%llu payload=%.1fKB wire=%.1fKB rect=%dx%d@%d,%d\n",
+                "[idrex] fps=%.1f sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms\n",
                 g_last_fps,
-                (unsigned long long)st.frames_sent,
-                (unsigned long long)st.frames_skipped,
-                (unsigned long long)st.frames_dropped,
-                (double)st.last_payload_bytes / 1024.0,
-                (double)st.last_wire_bytes / 1024.0,
-                st.draw_cols,
-                st.draw_rows,
-                st.origin_col,
-                st.origin_row
+                (unsigned long long)iv.sent,
+                (unsigned long long)iv.skipped,
+                (unsigned long long)iv.dropped,
+                avg_wire_kb,
+                rate_kbs,
+                avg_enc_ms,
+                avg_wr_ms,
+                max_ms
             );
         }
     }

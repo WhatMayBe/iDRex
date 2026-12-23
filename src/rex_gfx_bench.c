@@ -152,10 +152,10 @@ int main(int argc, char **argv) {
     uint32_t frame_num = 0;
     uint64_t start_ms = rex_tty_now_ms();
     uint64_t last_report_ms = start_ms;
-    uint64_t prev_sent = 0;
     uint64_t sum_payload_bytes = 0;
     uint64_t sum_wire_bytes = 0;
     uint64_t measured_frames = 0;
+    int last_draw_cols = 0, last_draw_rows = 0, last_origin_col = 0, last_origin_row = 0;
     uint64_t next_frame_ms = start_ms;
     uint64_t frame_interval_ms = (uint64_t)(1000 / target_fps);
     if (frame_interval_ms == 0) frame_interval_ms = 1;
@@ -200,13 +200,34 @@ int main(int argc, char **argv) {
             sum_payload_bytes += st.last_payload_bytes;
             sum_wire_bytes += st.last_wire_bytes;
             measured_frames++;
+            if (rex_tty_log_enabled() &&
+                (st.draw_cols != last_draw_cols || st.draw_rows != last_draw_rows ||
+                 st.origin_col != last_origin_col || st.origin_row != last_origin_row)) {
+                last_draw_cols = st.draw_cols;
+                last_draw_rows = st.draw_rows;
+                last_origin_col = st.origin_col;
+                last_origin_row = st.origin_row;
+                fprintf(
+                    stderr,
+                    "[bench] rect=%dx%d@%d,%d\n",
+                    st.draw_cols,
+                    st.draw_rows,
+                    st.origin_col,
+                    st.origin_row
+                );
+            }
         }
 
         if (now - last_report_ms >= 1000) {
-            kitty_gfx_stats_t st = kitty_gfx_get_stats(gfx);
-            uint64_t df = st.frames_sent - prev_sent;
-            prev_sent = st.frames_sent;
-            double fps = (double)df * 1000.0 / (double)(now - last_report_ms);
+            kitty_gfx_interval_t iv = kitty_gfx_take_interval(gfx);
+            double dt_s = (double)(now - last_report_ms) / 1000.0;
+            if (dt_s <= 0.0) dt_s = 1.0;
+            double fps = (double)iv.sent / dt_s;
+            double avg_wire_kb = iv.sent ? ((double)iv.wire_bytes / (double)iv.sent / 1024.0) : 0.0;
+            double rate_kbs = ((double)iv.wire_bytes / dt_s) / 1024.0;
+            double avg_enc_ms = iv.sent ? ((double)iv.encode_us / (double)iv.sent / 1000.0) : 0.0;
+            double avg_wr_ms = iv.sent ? ((double)iv.write_us / (double)iv.sent / 1000.0) : 0.0;
+            double max_ms = (double)iv.max_frame_us / 1000.0;
             last_report_ms = now;
 
             char status_msg[128];
@@ -216,24 +237,23 @@ int main(int argc, char **argv) {
                 "%s | %.1f fps | %.1f KB wire",
                 mode_name,
                 fps,
-                (double)st.last_wire_bytes / 1024.0
+                avg_wire_kb
             );
             rex_status_update(rex_tty_fd(), "working", -1, status_msg);
 
             if (rex_tty_log_enabled()) {
                 fprintf(
                     stderr,
-                    "[bench] fps=%.1f sent=%llu skip=%llu drop=%llu payload=%.1fKB wire=%.1fKB rect=%dx%d@%d,%d\n",
+                    "[bench] fps=%.1f sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms\n",
                     fps,
-                    (unsigned long long)st.frames_sent,
-                    (unsigned long long)st.frames_skipped,
-                    (unsigned long long)st.frames_dropped,
-                    (double)st.last_payload_bytes / 1024.0,
-                    (double)st.last_wire_bytes / 1024.0,
-                    st.draw_cols,
-                    st.draw_rows,
-                    st.origin_col,
-                    st.origin_row
+                    (unsigned long long)iv.sent,
+                    (unsigned long long)iv.skipped,
+                    (unsigned long long)iv.dropped,
+                    avg_wire_kb,
+                    rate_kbs,
+                    avg_enc_ms,
+                    avg_wr_ms,
+                    max_ms
                 );
             }
         }
@@ -248,10 +268,13 @@ done:
         double avg_payload_kb = measured_frames ? (double)sum_payload_bytes / (double)measured_frames / 1024.0 : 0.0;
         double avg_wire_kb = measured_frames ? (double)sum_wire_bytes / (double)measured_frames / 1024.0 : 0.0;
         double mbps = (double)sum_wire_bytes / ((double)elapsed_ms / 1000.0) / (1024.0 * 1024.0);
+        double avg_enc_ms = st.frames_sent ? ((double)st.total_encode_us / (double)st.frames_sent / 1000.0) : 0.0;
+        double avg_wr_ms = st.frames_sent ? ((double)st.total_write_us / (double)st.frames_sent / 1000.0) : 0.0;
+        double max_ms = (double)st.max_frame_us / 1000.0;
         if (rex_tty_log_enabled()) {
             fprintf(
                 stderr,
-                "[bench] SUMMARY mode=%s elapsed=%.2fs sent=%llu skip=%llu drop=%llu avg_fps=%.1f avg_payload=%.1fKB avg_wire=%.1fKB throughput=%.2fMB/s\n",
+                "[bench] SUMMARY mode=%s elapsed=%.2fs sent=%llu skip=%llu drop=%llu avg_fps=%.1f avg_payload=%.1fKB avg_wire=%.1fKB throughput=%.2fMB/s avg_enc=%.2fms avg_wr=%.2fms max=%.2fms\n",
                 mode_name,
                 (double)elapsed_ms / 1000.0,
                 (unsigned long long)st.frames_sent,
@@ -260,7 +283,10 @@ done:
                 avg_fps,
                 avg_payload_kb,
                 avg_wire_kb,
-                mbps
+                mbps,
+                avg_enc_ms,
+                avg_wr_ms,
+                max_ms
             );
         }
     }

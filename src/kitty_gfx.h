@@ -14,9 +14,23 @@ typedef struct {
 } kitty_gfx_config_t;
 
 typedef struct {
+    uint64_t sent;
+    uint64_t skipped;
+    uint64_t dropped;
+    uint64_t payload_bytes;
+    uint64_t wire_bytes;
+    uint64_t encode_us;     /* pack + hash + zlib + base64/ANSI format */
+    uint64_t write_us;      /* rex_tty_write_all() PTY write time */
+    uint64_t max_frame_us;  /* worst single-frame (encode + write) time */
+} kitty_gfx_interval_t;
+
+typedef struct {
     uint64_t frames_sent;
     uint64_t frames_skipped;    /* Unchanged framebuffer (FNV-1a hash match). */
     uint64_t frames_dropped;    /* PTY was not writable (backpressure drop). */
+    uint64_t total_encode_us;
+    uint64_t total_write_us;
+    uint64_t max_frame_us;
     size_t last_raw_bytes;      /* RGB24 size (width * height * 3). */
     size_t last_payload_bytes;  /* Post-zlib bytes (or raw if uncompressed). */
     size_t last_wire_bytes;     /* Final escaped bytes written to /dev/tty. */
@@ -58,6 +72,9 @@ int kitty_gfx_draw_frame(
 
 /* Return cumulative counters and last-frame byte counts. */
 kitty_gfx_stats_t kitty_gfx_get_stats(const kitty_gfx_renderer_t *r);
+
+/* Return per-interval counters/timings since the last call and reset them. */
+kitty_gfx_interval_t kitty_gfx_take_interval(kitty_gfx_renderer_t *r);
 
 /* Base64-encode helper reused by rex_status.c (no line wrapping, '=' padded). */
 size_t kitty_base64_encode(const uint8_t *src, size_t src_len, char *dst);
