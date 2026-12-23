@@ -362,6 +362,45 @@ local function make_log_block(run_dir)
   }
 end
 
+local function focus_new_window(ctx, win)
+  if type(win) ~= "table" then
+    return
+  end
+
+  if type(win.block_ids) == "table" and win.block_ids[1] then
+    pcall(rex.session.focus_block, { block_id = win.block_ids[1] })
+  elseif win.window_id then
+    pcall(rex.session.focus_window, { window_id = win.window_id })
+  end
+
+  local has_client = ctx ~= nil and (
+    ctx.client_id ~= nil or ctx.origin == "palette" or ctx.origin == "key"
+  )
+  if not has_client or not win.window_id then
+    return
+  end
+
+  if type(rex.client) ~= "table" or type(rex.client.queue) ~= "function" then
+    return
+  end
+
+  -- Find the 1-based tab index of win.window_id in the current session so we
+  -- can focus it via client.tab.goto (works on both local AND remote sessions,
+  -- whereas session.select resolves session_id on the local server only).
+  local tab_index = nil
+  local ok, view = pcall(rex.session.view, {})
+  if ok and type(view) == "table" and type(view.windows) == "table" then
+    for idx, w in ipairs(view.windows) do
+      if w.window_id == win.window_id then
+        tab_index = idx
+        break
+      end
+    end
+  end
+
+  pcall(rex.client.queue, "client.tab.goto", { index = tab_index or -1 })
+end
+
 rex.action{
   name        = "idrex",
   title       = "iDRex: Play…",
@@ -428,11 +467,14 @@ rex.action{
       layout = game_block
     end
 
-    rex.session.new_window{
+    local win, err = rex.session.new_window{
       window_label = chosen_title and ("iDRex — " .. chosen_title) or "iDRex",
       focus        = true,
       layout       = layout,
     }
+    if err ~= nil then error(err, 0) end
+    focus_new_window(ctx, win)
+    return { window_id = win.window_id, block_ids = win.block_ids }
   end,
 }
 
@@ -474,11 +516,14 @@ rex.action{
       },
     }
 
-    rex.session.new_window{
+    local win, err = rex.session.new_window{
       window_label = "iDRex Bench",
       focus        = true,
       layout       = rex.layout.horizontal(0.68, bench_block, make_log_block(run_dir)),
     }
+    if err ~= nil then error(err, 0) end
+    focus_new_window(ctx, win)
+    return { window_id = win.window_id, block_ids = win.block_ids }
   end,
 }
 
