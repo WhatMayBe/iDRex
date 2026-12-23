@@ -2,11 +2,14 @@
 #include "doomstat.h"
 #include "kitty_gfx.h"
 #include "kitty_input.h"
+#include "rex_audio_srv.h"
+#include "rex_sound.h"
 #include "rex_status.h"
 #include "rex_tty.h"
 
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +23,10 @@ static int g_target_fps = 35;
 static int g_use_zlib = 1;
 static int g_use_halfblock = 0;
 static int g_enable_status = 1;
+static int g_enable_audio = 0;
+static int g_audio_open = 0;
+static int g_audio_pcm_port = REX_AUDIO_DEFAULT_PCM_PORT;
+static int g_audio_ws_port = REX_AUDIO_DEFAULT_WS_PORT;
 
 static kitty_gfx_renderer_t *g_gfx = NULL;
 static uint64_t g_start_ms = 0;
@@ -95,14 +102,18 @@ void DG_Init(void) {
 
     rex_tty_size_t sz = rex_tty_get_size();
     if (rex_tty_log_enabled()) {
+        rex_audio_srv_stats_t ast = rex_audio_srv_get_stats();
         fprintf(
             stderr,
-            "[idrex] init %dx%d mode=%s target_fps=%d status=%d term=%dx%d px=%dx%d\n",
+            "[idrex] init %dx%d mode=%s target_fps=%d status=%d audio=%d (pcm=%d ws=%d) term=%dx%d px=%dx%d\n",
             DOOMGENERIC_RESX,
             DOOMGENERIC_RESY,
             g_use_halfblock ? "halfblock" : (g_use_zlib ? "kitty+zlib" : "kitty+raw"),
             g_target_fps,
             g_enable_status,
+            g_enable_audio,
+            ast.pcm_port,
+            ast.ws_port,
             sz.cols,
             sz.rows,
             sz.xpixel,
@@ -150,19 +161,42 @@ void DG_DrawFrame(void) {
             double avg_enc_ms = iv.sent ? ((double)iv.encode_us / (double)iv.sent / 1000.0) : 0.0;
             double avg_wr_ms = iv.sent ? ((double)iv.write_us / (double)iv.sent / 1000.0) : 0.0;
             double max_ms = (double)iv.max_frame_us / 1000.0;
-            fprintf(
-                stderr,
-                "[idrex] fps=%.1f sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms\n",
-                g_last_fps,
-                (unsigned long long)iv.sent,
-                (unsigned long long)iv.skipped,
-                (unsigned long long)iv.dropped,
-                avg_wire_kb,
-                rate_kbs,
-                avg_enc_ms,
-                avg_wr_ms,
-                max_ms
-            );
+            if (g_enable_audio) {
+                rex_sound_stats_t sst = rex_sound_get_stats();
+                rex_audio_srv_stats_t ast = rex_audio_srv_get_stats();
+                fprintf(
+                    stderr,
+                    "[idrex] fps=%.1f sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms audio(pcm=%d ws=%d voices=%d ns=%llu drops=%llu)\n",
+                    g_last_fps,
+                    (unsigned long long)iv.sent,
+                    (unsigned long long)iv.skipped,
+                    (unsigned long long)iv.dropped,
+                    avg_wire_kb,
+                    rate_kbs,
+                    avg_enc_ms,
+                    avg_wr_ms,
+                    max_ms,
+                    ast.pcm_clients,
+                    ast.ws_clients,
+                    sst.active_voices,
+                    (unsigned long long)sst.non_silent_chunks,
+                    (unsigned long long)ast.client_drops
+                );
+            } else {
+                fprintf(
+                    stderr,
+                    "[idrex] fps=%.1f sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms\n",
+                    g_last_fps,
+                    (unsigned long long)iv.sent,
+                    (unsigned long long)iv.skipped,
+                    (unsigned long long)iv.dropped,
+                    avg_wire_kb,
+                    rate_kbs,
+                    avg_enc_ms,
+                    avg_wr_ms,
+                    max_ms
+                );
+            }
         }
     }
 
@@ -480,10 +514,30 @@ static char *dup_str(const char *s) {
     return copy;
 }
 
+static void spawn_rex_open_player(int ws_port) {
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d", ws_port);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *args[] = {"rex", "open", url, NULL};
+        execvp("rex", args);
+        _exit(127);
+    }
+}
+
 static void print_usage(const char *prog) {
     fprintf(
         stderr,
-        "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--no-status] [doom args...]\n"
+        "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--no-status]\n"
+        "       [--audio] [--audio-pcm-port PORT] [--audio-ws-port PORT] [--audio-open]\n"
+        "       [doom args...]\n"
         "Run with no flags after `make install` to auto-discover your installed IWAD.\n"
         "Pass `-iwad game.wad` or `-file my_mod.wad` explicitly; PWADs placed in\n"
         "`~/.local/share/idrex/wads/` or `pwads/` are supported automatically.\n",
@@ -517,6 +571,17 @@ int main(int argc, char **argv) {
             g_use_halfblock = 1;
         } else if (strcmp(argv[i], "--no-status") == 0) {
             g_enable_status = 0;
+        } else if (strcmp(argv[i], "--audio") == 0) {
+            g_enable_audio = 1;
+        } else if (strcmp(argv[i], "--audio-open") == 0) {
+            g_enable_audio = 1;
+            g_audio_open = 1;
+        } else if (strcmp(argv[i], "--audio-pcm-port") == 0 && i + 1 < argc) {
+            g_enable_audio = 1;
+            g_audio_pcm_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--audio-ws-port") == 0 && i + 1 < argc) {
+            g_enable_audio = 1;
+            g_audio_ws_port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--rex-help") == 0) {
             print_usage(argv[0]);
             for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
@@ -585,12 +650,34 @@ int main(int argc, char **argv) {
     }
     doom_argv[doom_argc] = NULL;
 
+    if (g_enable_audio) {
+        rex_audio_srv_config_t acfg = {
+            .pcm_port = g_audio_pcm_port,
+            .ws_port = g_audio_ws_port,
+        };
+        if (rex_audio_srv_start(&acfg) == 0) {
+            rex_sound_set_sink(rex_audio_srv_push_pcm, NULL);
+            rex_sound_set_enabled(1);
+            if (g_audio_open && g_audio_ws_port > 0) {
+                rex_audio_srv_stats_t ast = rex_audio_srv_get_stats();
+                if (ast.ws_port > 0) spawn_rex_open_player(ast.ws_port);
+            }
+        } else {
+            fprintf(stderr, "idrex: warning: failed to bind audio server (pcm=%d ws=%d)\n",
+                    g_audio_pcm_port, g_audio_ws_port);
+        }
+    }
+
     doomgeneric_Create(doom_argc, doom_argv);
 
     while (!kitty_input_quit_requested()) {
         doomgeneric_Tick();
     }
 
+    if (g_enable_audio) {
+        rex_sound_set_sink(NULL, NULL);
+        rex_audio_srv_stop();
+    }
     kitty_gfx_destroy(g_gfx);
     g_gfx = NULL;
     rex_tty_shutdown();

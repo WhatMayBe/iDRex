@@ -1,6 +1,7 @@
 build/
 rex_gfx_bench
 idrex
+idrex_audio
 *.log
 third_party/
 wads/

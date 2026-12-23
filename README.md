@@ -52,9 +52,28 @@ Fetches `ozkl/doomgeneric` and free IWADs (`doom1.wad`, `freedoom1.wad`, `freedo
 - **Rex CLI:** `rex do idrex`
 - **Shell on server:** `idrex`
 
-Flags: `--fps N` (default `35`), `--halfblock` (24-bit ANSI fallback), `--no-zlib`, `--no-status`, `--rex-help`. Drop extra IWADs (`doom.wad`, `doom2.wad`, `tnt.wad`, `plutonia.wad`) or PWADs into `~/.local/share/idrex/wads/` (or `pwads/`) on the server and they appear in **`iDRex: Play…`**.
+Flags: `--fps N` (default `35`), `--halfblock` (24-bit ANSI fallback), `--no-zlib`, `--no-status`, `--audio`, `--audio-open`, `--rex-help`. Drop extra IWADs (`doom.wad`, `doom2.wad`, `tnt.wad`, `plutonia.wad`) or PWADs into `~/.local/share/idrex/wads/` (or `pwads/`) on the server and they appear in **`iDRex: Play…`**.
 
-*Experimental out-of-band audio lives on the [`spike/audio`](https://github.com/WhatMayBe/iDRex/tree/spike/audio) branch.*
+## Audio (Experimental)
+
+Opt-in, zero-SDL 22.05 kHz stereo DMX SFX mixer running inside `idrex`, streamed out-of-band over Rex's tunnel (`com.superlogical.tunnel`) on `127.0.0.1:1994` (HTTP + WebSocket `AudioWorklet` player) and `127.0.0.1:1993` (raw TCP PCM for macOS `idrex_audio`). Launch via **`iDRex: Play with Audio…`** in the Command Palette, or:
+
+```sh
+# Browser AudioWorklet player (Mac + iOS, auto-forwarded by `rex open`):
+idrex --audio-open
+
+# Or native macOS CoreAudio receiver (zero browser tab):
+idrex --audio
+# On your Mac (add `rex -S myhost forward new -L 1993:127.0.0.1:1993` if remote):
+idrex_audio --port 1993 --buffer-ms 70
+```
+
+**Platform limitations:**
+- **No native terminal/Rex audio protocol yet:** Rex 1.0.1 has no PTY audio escape sequence or audio block, so sound rides out-of-band over `com.superlogical.tunnel` instead of inside the terminal pane.
+- **SFX only:** Decodes Doom DMX sound effects; MIDI/MUS background music is not yet implemented.
+- **Browser autoplay & iOS backgrounding:** `--audio-open` requires one click on **Start Audio** in the opened tab, and iOS Safari may suspend audio if backgrounded.
+- **macOS-only native receiver:** `idrex_audio` uses CoreAudio (`AudioToolbox`) and needs a `rex forward` tunnel for remote hosts.
+- **~105–125 ms latency & shared-link congestion:** Fixed 70 ms jitter buffer lags video slightly (~70–85 ms), and high-FPS video on a slow link can starve audio on the shared tunnel (lower `--fps`).
 
 ## Controls
 
