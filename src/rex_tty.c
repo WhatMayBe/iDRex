@@ -1,0 +1,266 @@
+#include "rex_tty.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static int g_tty_fd = -1;
+static struct termios g_orig_termios;
+static int g_termios_saved = 0;
+static int g_log_enabled = 0;
+static int g_initialized = 0;
+static volatile sig_atomic_t g_resized = 0;
+static volatile sig_atomic_t g_shutting_down = 0;
+static rex_tty_size_t g_cached_size = {80, 24, 0, 0};
+
+/*
+ * Escape sequences sent to enter and exit "game mode" on /dev/tty:
+ *   CSI ? 1049 h/l   alternate screen buffer (keeps shell scrollback intact)
+ *   CSI ? 25 l/h     hide / restore text cursor
+ *   CSI > 3 u        push Kitty keyboard mode:
+ *                      bit 0 (1) = disambiguate escape codes
+ *                      bit 1 (2) = report press / repeat / release events
+ *   CSI < u          pop Kitty keyboard mode back to shell default
+ *   APC G a=d ...    delete image slot i=1 quietly (q=2)
+ *   OSC 7501         clear tab-bar / session-picker status to "done"
+ */
+static const char k_enter_seq[] =
+    "\x1b[?1049h"
+    "\x1b[?25l"
+    "\x1b[>3u"
+    "\x1b[2J\x1b[H";
+
+static const char k_exit_seq[] =
+    "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
+    "\x1b]7501;state=done:app=idrex\x1b\\"
+    "\x1b[<u"
+    "\x1b[?25h"
+    "\x1b[?1049l";
+
+static void handle_sigwinch(int sig) {
+    (void)sig;
+    g_resized = 1;
+}
+
+static void handle_fatal_signal(int sig) {
+    rex_tty_shutdown();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void query_winsize(void) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (g_tty_fd >= 0 && ioctl(g_tty_fd, TIOCGWINSZ, &ws) == 0) {
+        if (ws.ws_col > 0) g_cached_size.cols = (int)ws.ws_col;
+        if (ws.ws_row > 0) g_cached_size.rows = (int)ws.ws_row;
+        g_cached_size.xpixel = (int)ws.ws_xpixel;
+        g_cached_size.ypixel = (int)ws.ws_ypixel;
+    }
+}
+
+static void write_best_effort(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, data + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = {fd, POLLOUT, 0};
+            if (poll(&pfd, 1, 20) <= 0) break;
+        } else {
+            break;
+        }
+    }
+}
+
+int rex_tty_init(void) {
+    if (g_initialized) return 0;
+
+    /*
+     * Open /dev/tty directly instead of writing frames to STDOUT_FILENO.
+     * That keeps the terminal graphics/input stream completely isolated from
+     * Doom's own printf()/puts() calls and our stderr diagnostic logs.
+     */
+    g_tty_fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+    if (g_tty_fd < 0) {
+        fprintf(stderr, "rex_tty: failed to open /dev/tty: %s\n", strerror(errno));
+        return -1;
+    }
+
+    /*
+     * Stream isolation for stdout:
+     * - If stderr is redirected (e.g. `2> doom.log`), route stdout into stderr
+     *   so Doom's startup diagnostics land cleanly in the log file.
+     * - If stderr is still attached to the live terminal pane, silence stdout
+     *   to /dev/null so stray prints can never corrupt Kitty APC chunks.
+     */
+    if (!isatty(STDERR_FILENO)) {
+        g_log_enabled = 1;
+        dup2(STDERR_FILENO, STDOUT_FILENO);
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        setvbuf(stderr, NULL, _IOLBF, 0);
+    } else {
+        g_log_enabled = 0;
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            close(devnull);
+        }
+    }
+
+    /* Save original terminal settings so shutdown can restore the shell. */
+    if (tcgetattr(g_tty_fd, &g_orig_termios) != 0) {
+        fprintf(stderr, "rex_tty: tcgetattr failed: %s\n", strerror(errno));
+        close(g_tty_fd);
+        g_tty_fd = -1;
+        return -1;
+    }
+    g_termios_saved = 1;
+
+    /*
+     * Put /dev/tty into raw mode:
+     * - ICANON off: deliver every keypress immediately (no waiting for Enter)
+     * - ECHO off:   don't print typed keys over the rendered frame
+     * - ISIG off:   let Ctrl reach Doom as a key (Ctrl+Q/C handled in parser)
+     * - IEXTEN off: disable implementation-defined input processing
+     * - IXON off:   disable Ctrl+S / Ctrl+Q software flow control
+     * - ICRNL off:  keep CR (13) distinct from LF (10)
+     * - VMIN=0, VTIME=0: read() returns immediately when no input is queued
+     */
+    struct termios raw = g_orig_termios;
+    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO | ISIG | IEXTEN);
+    raw.c_iflag &= (tcflag_t)~(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(g_tty_fd, TCSANOW, &raw) != 0) {
+        fprintf(stderr, "rex_tty: tcsetattr(raw) failed: %s\n", strerror(errno));
+        close(g_tty_fd);
+        g_tty_fd = -1;
+        g_termios_saved = 0;
+        return -1;
+    }
+
+    /* Make tty_fd non-blocking for input polling and pre-frame backpressure. */
+    int flags = fcntl(g_tty_fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(g_tty_fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    query_winsize();
+
+    /* Install resize and cleanup signal handlers. */
+    struct sigaction sa_winch;
+    memset(&sa_winch, 0, sizeof(sa_winch));
+    sa_winch.sa_handler = handle_sigwinch;
+    sigemptyset(&sa_winch.sa_mask);
+    sigaction(SIGWINCH, &sa_winch, NULL);
+
+    struct sigaction sa_exit;
+    memset(&sa_exit, 0, sizeof(sa_exit));
+    sa_exit.sa_handler = handle_fatal_signal;
+    sigemptyset(&sa_exit.sa_mask);
+    sigaction(SIGINT, &sa_exit, NULL);
+    sigaction(SIGTERM, &sa_exit, NULL);
+    sigaction(SIGHUP, &sa_exit, NULL);
+    sigaction(SIGQUIT, &sa_exit, NULL);
+
+    g_initialized = 1;
+    g_shutting_down = 0;
+    atexit(rex_tty_shutdown);
+
+    if (rex_tty_write_all(k_enter_seq, sizeof(k_enter_seq) - 1) != 0) {
+        rex_tty_shutdown();
+        return -1;
+    }
+
+    return 0;
+}
+
+void rex_tty_shutdown(void) {
+    if (g_shutting_down) return;
+    g_shutting_down = 1;
+
+    if (g_tty_fd >= 0) {
+        if (g_initialized) {
+            write_best_effort(g_tty_fd, k_exit_seq, sizeof(k_exit_seq) - 1);
+        }
+        if (g_termios_saved) {
+            tcsetattr(g_tty_fd, TCSANOW, &g_orig_termios);
+            g_termios_saved = 0;
+        }
+        close(g_tty_fd);
+        g_tty_fd = -1;
+    }
+    g_initialized = 0;
+}
+
+int rex_tty_fd(void) {
+    return g_tty_fd;
+}
+
+int rex_tty_log_enabled(void) {
+    return g_log_enabled;
+}
+
+rex_tty_size_t rex_tty_get_size(void) {
+    query_winsize();
+    return g_cached_size;
+}
+
+int rex_tty_consume_resize(rex_tty_size_t *out_size) {
+    if (!g_resized) {
+        if (out_size) *out_size = g_cached_size;
+        return 0;
+    }
+    g_resized = 0;
+    query_winsize();
+    if (out_size) *out_size = g_cached_size;
+    return 1;
+}
+
+int rex_tty_can_write(void) {
+    if (g_tty_fd < 0) return 0;
+    struct pollfd pfd = {g_tty_fd, POLLOUT, 0};
+    int rc = poll(&pfd, 1, 0);
+    return (rc > 0 && (pfd.revents & POLLOUT) != 0) ? 1 : 0;
+}
+
+int rex_tty_write_all(const void *buf, size_t len) {
+    if (g_tty_fd < 0) return -1;
+    const uint8_t *ptr = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(g_tty_fd, ptr + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = {g_tty_fd, POLLOUT, 0};
+            int rc = poll(&pfd, 1, 50);
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc == 0) continue;
+            if (rc < 0) return -1;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+uint64_t rex_tty_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
