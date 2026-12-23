@@ -1,0 +1,272 @@
+#include "doomkeys.h"
+#include "kitty_gfx.h"
+#include "kitty_input.h"
+#include "rex_status.h"
+#include "rex_tty.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define BENCH_W 320
+#define BENCH_H 200
+
+static int g_move_up = 0;
+static int g_move_down = 0;
+static int g_move_left = 0;
+static int g_move_right = 0;
+
+static void on_key_debug(int pressed, unsigned char doom_key, uint32_t raw_cp, const char *src) {
+    if (rex_tty_log_enabled()) {
+        fprintf(
+            stderr,
+            "[key] %s doom=0x%02x raw=%u src=%s\n",
+            pressed ? "DOWN" : "UP  ",
+            doom_key,
+            raw_cp,
+            src
+        );
+    }
+}
+
+static void render_test_frame(uint32_t *fb, uint32_t frame_num, int box_x, int box_y) {
+    /*
+     * Animated synthetic scene with both smooth gradients and sharp moving
+     * edges — loosely similar to Doom's paletted walls/lighting for honest
+     * zlib compression and throughput measurement.
+     */
+    for (int y = 0; y < BENCH_H; y++) {
+        uint8_t base_g = (uint8_t)((y * 255) / BENCH_H);
+        for (int x = 0; x < BENCH_W; x++) {
+            uint8_t r = (uint8_t)(((x + (int)frame_num * 3) & 0xFF) & 0xF0);
+            uint8_t g = (uint8_t)((base_g ^ (((x >> 3) + (int)(frame_num >> 1)) << 3)) & 0xF0);
+            uint8_t b = (uint8_t)((((y + (int)frame_num * 2) >> 2) * 16) & 0xF0);
+            fb[y * BENCH_W + x] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    }
+
+    /* Draw a bright 24x24 player-controlled square with white border. */
+    const int size = 24;
+    for (int dy = 0; dy < size; dy++) {
+        int py = box_y + dy;
+        if (py < 0 || py >= BENCH_H) continue;
+        for (int dx = 0; dx < size; dx++) {
+            int px = box_x + dx;
+            if (px < 0 || px >= BENCH_W) continue;
+            int border = (dx < 2 || dx >= size - 2 || dy < 2 || dy >= size - 2);
+            fb[py * BENCH_W + px] = border ? 0x00FFFFFFU : 0x00FF3B30U;
+        }
+    }
+}
+
+static void print_usage(const char *prog) {
+    fprintf(
+        stderr,
+        "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--burst [SECS]] [--duration SECS]\n",
+        prog
+    );
+}
+
+int main(int argc, char **argv) {
+    int target_fps = 35;
+    int use_zlib = 1;
+    int use_halfblock = 0;
+    int burst_mode = 0;
+    double duration_s = 0.0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
+            target_fps = atoi(argv[++i]);
+            if (target_fps < 1) target_fps = 1;
+        } else if (strcmp(argv[i], "--no-zlib") == 0) {
+            use_zlib = 0;
+        } else if (strcmp(argv[i], "--halfblock") == 0) {
+            use_halfblock = 1;
+        } else if (strcmp(argv[i], "--burst") == 0) {
+            burst_mode = 1;
+            duration_s = 3.0;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                duration_s = atof(argv[++i]);
+            }
+        } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
+            duration_s = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (rex_tty_init() != 0) {
+        return 1;
+    }
+
+    kitty_gfx_config_t cfg = {
+        .width = BENCH_W,
+        .height = BENCH_H,
+        .use_zlib = use_zlib,
+        .use_halfblock = use_halfblock,
+    };
+    kitty_gfx_renderer_t *gfx = kitty_gfx_create(&cfg);
+    if (!gfx) {
+        fprintf(stderr, "rex_gfx_bench: failed to allocate renderer\n");
+        rex_tty_shutdown();
+        return 1;
+    }
+
+    uint32_t *fb = (uint32_t *)malloc((size_t)BENCH_W * (size_t)BENCH_H * sizeof(uint32_t));
+    if (!fb) {
+        kitty_gfx_destroy(gfx);
+        rex_tty_shutdown();
+        return 1;
+    }
+
+    kitty_input_init();
+    kitty_input_set_debug_cb(on_key_debug);
+    rex_status_reset();
+
+    rex_tty_size_t sz = rex_tty_get_size();
+    const char *mode_name = use_halfblock ? "halfblock" : (use_zlib ? "kitty+zlib" : "kitty+raw");
+    if (rex_tty_log_enabled()) {
+        fprintf(
+            stderr,
+            "[bench] start mode=%s burst=%d duration=%.2fs target_fps=%d term=%dx%d px=%dx%d\n",
+            mode_name,
+            burst_mode,
+            duration_s,
+            target_fps,
+            sz.cols,
+            sz.rows,
+            sz.xpixel,
+            sz.ypixel
+        );
+    }
+
+    int box_x = (BENCH_W - 24) / 2;
+    int box_y = (BENCH_H - 24) / 2;
+    uint32_t frame_num = 0;
+    uint64_t start_ms = rex_tty_now_ms();
+    uint64_t last_report_ms = start_ms;
+    uint64_t prev_sent = 0;
+    uint64_t sum_payload_bytes = 0;
+    uint64_t sum_wire_bytes = 0;
+    uint64_t measured_frames = 0;
+    uint64_t next_frame_ms = start_ms;
+    uint64_t frame_interval_ms = (uint64_t)(1000 / target_fps);
+    if (frame_interval_ms == 0) frame_interval_ms = 1;
+
+    while (!kitty_input_quit_requested()) {
+        uint64_t now = rex_tty_now_ms();
+        if (duration_s > 0.0 && (double)(now - start_ms) >= duration_s * 1000.0) {
+            break;
+        }
+
+        kitty_input_poll();
+        int pressed = 0;
+        unsigned char dk = 0;
+        while (kitty_input_pop(&pressed, &dk)) {
+            if (dk == KEY_UPARROW)    g_move_up = pressed;
+            if (dk == KEY_DOWNARROW)  g_move_down = pressed;
+            if (dk == KEY_LEFTARROW || dk == KEY_STRAFE_L)  g_move_left = pressed;
+            if (dk == KEY_RIGHTARROW || dk == KEY_STRAFE_R) g_move_right = pressed;
+            if (pressed && dk == KEY_ESCAPE) goto done;
+        }
+
+        if (!burst_mode && now < next_frame_ms) {
+            usleep(1000);
+            continue;
+        }
+        next_frame_ms = now + frame_interval_ms;
+
+        if (g_move_up)    box_y -= 3;
+        if (g_move_down)  box_y += 3;
+        if (g_move_left)  box_x -= 3;
+        if (g_move_right) box_x += 3;
+        if (box_x < 0) box_x = 0;
+        if (box_y < 0) box_y = 0;
+        if (box_x > BENCH_W - 24) box_x = BENCH_W - 24;
+        if (box_y > BENCH_H - 24) box_y = BENCH_H - 24;
+
+        int force_redraw = rex_tty_consume_resize(&sz);
+        render_test_frame(fb, frame_num++, box_x, box_y);
+        int sent = kitty_gfx_draw_frame(gfx, fb, &sz, force_redraw);
+        if (sent > 0) {
+            kitty_gfx_stats_t st = kitty_gfx_get_stats(gfx);
+            sum_payload_bytes += st.last_payload_bytes;
+            sum_wire_bytes += st.last_wire_bytes;
+            measured_frames++;
+        }
+
+        if (now - last_report_ms >= 1000) {
+            kitty_gfx_stats_t st = kitty_gfx_get_stats(gfx);
+            uint64_t df = st.frames_sent - prev_sent;
+            prev_sent = st.frames_sent;
+            double fps = (double)df * 1000.0 / (double)(now - last_report_ms);
+            last_report_ms = now;
+
+            char status_msg[128];
+            snprintf(
+                status_msg,
+                sizeof(status_msg),
+                "%s | %.1f fps | %.1f KB wire",
+                mode_name,
+                fps,
+                (double)st.last_wire_bytes / 1024.0
+            );
+            rex_status_update(rex_tty_fd(), "working", -1, status_msg);
+
+            if (rex_tty_log_enabled()) {
+                fprintf(
+                    stderr,
+                    "[bench] fps=%.1f sent=%llu skip=%llu drop=%llu payload=%.1fKB wire=%.1fKB rect=%dx%d@%d,%d\n",
+                    fps,
+                    (unsigned long long)st.frames_sent,
+                    (unsigned long long)st.frames_skipped,
+                    (unsigned long long)st.frames_dropped,
+                    (double)st.last_payload_bytes / 1024.0,
+                    (double)st.last_wire_bytes / 1024.0,
+                    st.draw_cols,
+                    st.draw_rows,
+                    st.origin_col,
+                    st.origin_row
+                );
+            }
+        }
+    }
+
+done:
+    {
+        uint64_t elapsed_ms = rex_tty_now_ms() - start_ms;
+        if (elapsed_ms == 0) elapsed_ms = 1;
+        kitty_gfx_stats_t st = kitty_gfx_get_stats(gfx);
+        double avg_fps = (double)st.frames_sent * 1000.0 / (double)elapsed_ms;
+        double avg_payload_kb = measured_frames ? (double)sum_payload_bytes / (double)measured_frames / 1024.0 : 0.0;
+        double avg_wire_kb = measured_frames ? (double)sum_wire_bytes / (double)measured_frames / 1024.0 : 0.0;
+        double mbps = (double)sum_wire_bytes / ((double)elapsed_ms / 1000.0) / (1024.0 * 1024.0);
+        if (rex_tty_log_enabled()) {
+            fprintf(
+                stderr,
+                "[bench] SUMMARY mode=%s elapsed=%.2fs sent=%llu skip=%llu drop=%llu avg_fps=%.1f avg_payload=%.1fKB avg_wire=%.1fKB throughput=%.2fMB/s\n",
+                mode_name,
+                (double)elapsed_ms / 1000.0,
+                (unsigned long long)st.frames_sent,
+                (unsigned long long)st.frames_skipped,
+                (unsigned long long)st.frames_dropped,
+                avg_fps,
+                avg_payload_kb,
+                avg_wire_kb,
+                mbps
+            );
+        }
+    }
+
+    free(fb);
+    kitty_gfx_destroy(gfx);
+    rex_tty_shutdown();
+    return 0;
+}
