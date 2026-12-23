@@ -69,10 +69,9 @@ local function discover_wads()
   local dirs = shell_quote_dirs()
 
   for _, dir in ipairs(dirs) do
-    local escaped = dir:gsub("'", "'\\''")
-    local pipe = io.popen("ls -1 '" .. escaped .. "' 2>/dev/null")
-    if pipe then
-      for entry in pipe:lines() do
+    local res = rex.exec({ "ls", "-1", dir })
+    if res and res.ok and res.stdout then
+      for entry in res.stdout:gmatch("[^\r\n]+") do
         local lower = entry:lower()
         if lower:match("%.wad$") then
           local full = dir .. "/" .. entry
@@ -87,7 +86,6 @@ local function discover_wads()
           end
         end
       end
-      pipe:close()
     end
   end
 
