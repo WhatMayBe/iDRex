@@ -108,7 +108,7 @@ Within the matching directory, `find_wad_in_dir()` ranks candidates by this pref
 
 `doom.wad`, `doomu.wad`, `doom2.wad`, `freedoom1.wad`, `freedoom2.wad`, `doom1.wad`, `tnt.wad`, `plutonia.wad`, `chex.wad`, `hacx.wad`.
 
-## 9. Zero-Dependency Build & Install Layout
+## 9. Minimal-Dependency Build & Install Layout
 
 [`Makefile`](../Makefile) builds both `rex_gfx_bench` and `idrex` with `clang -O2`, `-D_DEFAULT_SOURCE` (for POSIX APIs under Linux glibc), and only `-lm -lz`. `make deps` runs [`scripts/fetch_deps.sh`](../scripts/fetch_deps.sh) to shallow-clone `ozkl/doomgeneric` and download Freedoom Phase 1 (`v0.13.0`, `freedoom1.wad`) into `third_party/` and `wads/`.
 

@@ -28,7 +28,7 @@ Rex 1.0.1 has no PTY escape sequence for audio and no native audio block type. T
 
 Both playback paths share one server-side audio engine ([src/rex_sound.h](../src/rex_sound.h), [src/rex_sound.c](../src/rex_sound.c), [src/rex_audio_srv.h](../src/rex_audio_srv.h), [src/rex_audio_srv.c](../src/rex_audio_srv.c)):
 
-- **Zero SDL dependencies:** Replaces upstream `i_sound.o` directly (skipping its unused `#include <SDL_mixer.h>`) with zero edits to `third_party/doomgeneric`.
+- **No external audio libraries:** Replaces upstream `i_sound.o` directly (avoiding its unused `#include <SDL_mixer.h>` dependency on the SDL multimedia library) with zero edits to `third_party/doomgeneric`.
 - **DMX SFX decoding:** `decode_dmx_lump()` parses Doom format-`0x0003` lumps, strips the 16-byte DMX lead and trail padding (`data + 24`, `length - 32`), converts unsigned 8-bit mono (center `128`) to signed 16-bit PCM, and linearly resamples to 22,050 Hz (`REX_AUDIO_RATE`).
 - **16-channel stereo mixer:** `NUM_MIX_CHANNELS` (`16`) voices using Doom's `0..254` stereo separation range, scaled with slight headroom.
 - **Soft-clipping** (gentle compression instead of harsh flat-top distortion): Samples above ~75% full scale (`24576`) curve smoothly toward `32767` via `24576 + (excess * 8191) / (excess + 8191)`, preventing crackle during 6–8 voice firefights.

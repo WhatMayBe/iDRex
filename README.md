@@ -2,7 +2,7 @@
 
 Yes, [Rex](https://www.superlogical.com/rex/docs) runs Doom.
 
-Zero-dependency [doomgeneric](https://github.com/ozkl/doomgeneric) backend over standard terminal protocols (Kitty Graphics, Kitty Keyboard, `DEC 2026`, `OSC 7501`) via [`libghostty`](https://ghostty.org/)—works on any local or remote Rex server from Mac and iOS, with Freedoom and classic id Software WADs. Once Rex ships GUI blocks, we'll aim higher than Doom in a terminal.
+[doomgeneric](https://github.com/ozkl/doomgeneric) backend over standard terminal protocols (Kitty Graphics, Kitty Keyboard, `DEC 2026`, `OSC 7501`) via [`libghostty`](https://ghostty.org/)—builds with just a C compiler and `zlib` (no graphics or multimedia libraries needed), and works on any local or remote Rex server from Mac and iOS, with Freedoom and classic id Software WADs. Once Rex ships GUI blocks, we'll aim higher than Doom in a terminal.
 
 ## Setup
 
@@ -56,7 +56,7 @@ Flags: `--fps N` (default `35`), `--halfblock` (24-bit ANSI fallback), `--no-zli
 
 ## Audio (Experimental)
 
-Opt-in, zero-SDL 22.05 kHz stereo DMX SFX mixer streamed out-of-band over Rex's tunnel (`com.superlogical.tunnel`). **`iDRex: Play with Audio…`** automatically uses the native macOS CoreAudio receiver (`idrex_audio`) on Mac—auto-forwarding remote servers and cleaning up both receiver and tunnel on exit—and falls back to the browser `AudioWorklet` player on iOS or clients without `idrex_audio`.
+Opt-in 22.05 kHz stereo sound-effects mixer built directly into `idrex` (no external audio libraries needed) and streamed out-of-band over Rex's tunnel (`com.superlogical.tunnel`). **`iDRex: Play with Audio…`** automatically uses the native macOS CoreAudio receiver (`idrex_audio`) on Mac—auto-forwarding remote servers and cleaning up both receiver and tunnel on exit—and falls back to the browser `AudioWorklet` player on iOS or clients without `idrex_audio`.
 
 ```sh
 # Native macOS CoreAudio receiver (zero browser tab):
