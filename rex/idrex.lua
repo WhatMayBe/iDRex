@@ -490,6 +490,112 @@ local function focus_new_window(ctx, win)
   pcall(rex.client.queue, "client.tab.goto", { index = tab_index or -1 })
 end
 
+local audio_port_seq = 0
+
+local native_audio_script = [[
+audio_bin="$1"
+local_port="$2"
+remote_server="$3"
+remote_session="$4"
+remote_port="$5"
+
+fwd_pid=""
+audio_pid=""
+cleaned=0
+
+cleanup() {
+  [ "$cleaned" = "1" ] && return
+  cleaned=1
+  if [ -n "$audio_pid" ]; then
+    kill -TERM "$audio_pid" 2>/dev/null || true
+    wait "$audio_pid" 2>/dev/null || true
+  fi
+  if [ -n "$fwd_pid" ]; then
+    kill -TERM "$fwd_pid" 2>/dev/null || true
+    wait "$fwd_pid" 2>/dev/null || true
+  fi
+}
+
+trap 'cleanup; exit 0' HUP INT TERM
+trap 'cleanup' EXIT
+
+if [ -n "$remote_server" ]; then
+  rex_bin="rex"
+  for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex"; do
+    if [ -x "$p" ]; then rex_bin="$p"; break; fi
+  done
+  if [ -n "$remote_session" ]; then
+    "$rex_bin" -S "$remote_server" forward new -s "$remote_session" -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
+  else
+    "$rex_bin" -S "$remote_server" forward new -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
+  fi
+  fwd_pid=$!
+fi
+
+"$audio_bin" --host 127.0.0.1 --port "$local_port" --buffer-ms 70 --exit-on-eof --connect-timeout 15 >/dev/null 2>&1 &
+audio_pid=$!
+
+wait "$audio_pid"
+cleanup
+exit 0
+]]
+
+local function is_local_macos_client(ctx)
+  if ctx == nil or ctx.client_id == nil then
+    return true
+  end
+  local ok, res = pcall(rex.call, "client.list", {})
+  if not ok or type(res) ~= "table" or type(res.clients) ~= "table" then
+    return false
+  end
+  for _, c in ipairs(res.clients) do
+    if c.client_id == ctx.client_id then
+      local is_mac = (type(c.info) == "table" and c.info.platform == "macos")
+      local is_local = (type(c.principal) == "table" and c.principal.transport == "unix")
+      return is_mac and is_local
+    end
+  end
+  return false
+end
+
+local function find_local_audio_bin()
+  if type(rex.exec) ~= "function" and type(rex.exec) ~= "table" then
+    return nil
+  end
+  local probe = [[for p in "$HOME/.local/bin/idrex_audio" /opt/homebrew/bin/idrex_audio /usr/local/bin/idrex_audio; do [ -x "$p" ] && { printf '%s' "$p"; exit 0; }; done; command -v idrex_audio 2>/dev/null || true]]
+  local ok, res = pcall(rex.exec, { "/bin/sh", "-c", probe })
+  if not ok or not res or not res.ok or not res.stdout then
+    return nil
+  end
+  local path = res.stdout:match("^%s*(.-)%s*$")
+  if path ~= "" then
+    return path
+  end
+  return nil
+end
+
+local function alloc_audio_ports(is_remote)
+  audio_port_seq = (audio_port_seq + 1) % 60
+  local remote_port = 19930 + ((os.time() + audio_port_seq) % 60)
+  local local_port = is_remote and (remote_port + 10000) or remote_port
+  return local_port, remote_port
+end
+
+local function start_native_audio_supervisor(audio_bin, local_port, ctx, remote_port)
+  if type(rex.exec) ~= "table" or type(rex.exec.start) ~= "function" then
+    return false
+  end
+  local h = rex.exec.start({
+    "/bin/sh", "-c", native_audio_script, "_",
+    audio_bin,
+    tostring(local_port),
+    (ctx and ctx.server) or "",
+    (ctx and ctx.session_id) or "",
+    tostring(remote_port),
+  }, { detach = true })
+  return h ~= nil
+end
+
 local function run_idrex_play(ctx, args)
   local wad = args.wad
   local pwad = args.pwad
@@ -510,7 +616,7 @@ local function run_idrex_play(ctx, args)
         })
       end
       local picked = rex.ui.pick{
-        title       = args.audio_open and "iDRex (Audio) — Choose Game" or "iDRex — Choose Game",
+        title       = (args.audio_auto or args.audio_open) and "iDRex (Audio) — Choose Game" or "iDRex — Choose Game",
         placeholder = "Filter games (WADs / PWADs)",
         items       = items,
       }
@@ -584,11 +690,31 @@ local function run_idrex_play(ctx, args)
     table.insert(extra, "--fps")
     table.insert(extra, tostring(args.fps))
   end
-  if args.audio_open then
+
+  local native_audio = nil
+  if args.audio_auto then
+    local audio_bin = is_local_macos_client(ctx) and find_local_audio_bin() or nil
+    if audio_bin then
+      local local_port, remote_port = alloc_audio_ports(ctx ~= nil and ctx.server ~= nil)
+      native_audio = {
+        audio_bin   = audio_bin,
+        local_port  = local_port,
+        remote_port = remote_port,
+      }
+      table.insert(extra, "--audio")
+      table.insert(extra, "--audio-pcm-port")
+      table.insert(extra, tostring(remote_port))
+      table.insert(extra, "--audio-ws-port")
+      table.insert(extra, "0")
+    else
+      table.insert(extra, "--audio-open")
+    end
+  elseif args.audio_open then
     table.insert(extra, "--audio-open")
   elseif args.audio then
     table.insert(extra, "--audio")
   end
+
   if #pwad_list > 0 then
     table.insert(extra, "-file")
     for _, f in ipairs(pwad_list) do
@@ -618,6 +744,14 @@ local function run_idrex_play(ctx, args)
     layout       = layout,
   }
   if err ~= nil then error(err, 0) end
+  if native_audio then
+    start_native_audio_supervisor(
+      native_audio.audio_bin,
+      native_audio.local_port,
+      ctx,
+      native_audio.remote_port
+    )
+  end
   focus_new_window(ctx, win)
   return { window_id = win.window_id, block_ids = win.block_ids }
 end
@@ -644,21 +778,26 @@ rex.action{
 rex.action{
   name        = "idrex_audio",
   title       = "iDRex: Play with Audio…",
-  description = "Pick a game (WAD/PWAD) and launch iDRex with browser AudioWorklet SFX",
+  description = "Pick a game (WAD/PWAD) and launch iDRex with audio (native CoreAudio on Mac, browser fallback on iOS)",
   category    = "iDRex",
   keywords    = "doom freedoom game idrex wad pwad audio sound",
   args        = {
-    wad  = "string?",
-    pwad = "string?",
-    fps  = "integer?",
-    logs = "boolean?",
+    wad     = "string?",
+    pwad    = "string?",
+    fps     = "integer?",
+    logs    = "boolean?",
+    browser = "boolean?",
   },
   run = function(ctx, args)
     local opts = {}
     for k, v in pairs(args or {}) do
       opts[k] = v
     end
-    opts.audio_open = true
+    if args and args.browser then
+      opts.audio_open = true
+    else
+      opts.audio_auto = true
+    end
     return run_idrex_play(ctx, opts)
   end,
 }

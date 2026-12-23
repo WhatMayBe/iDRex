@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -168,9 +169,41 @@ static int read_exact(int fd, uint8_t *buf, size_t len) {
 static void print_usage(const char *prog) {
     fprintf(
         stderr,
-        "Usage: %s [--host HOST] [--port PORT] [--buffer-ms MS] [--duration SECS] [--no-output]\n",
+        "Usage: %s [--host HOST] [--port PORT] [--buffer-ms MS] [--duration SECS]\n"
+        "       [--exit-on-eof] [--connect-timeout SECS] [--no-output]\n",
         prog
     );
+}
+
+static AudioQueueRef start_coreaudio(int *no_output_ptr) {
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = SAMPLE_RATE;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    fmt.mFramesPerPacket = 1;
+    fmt.mChannelsPerFrame = CHANNELS;
+    fmt.mBitsPerChannel = 16;
+    fmt.mBytesPerFrame = BYTES_PER_FRAME;
+    fmt.mBytesPerPacket = BYTES_PER_FRAME;
+
+    AudioQueueRef aq = NULL;
+    OSStatus st = AudioQueueNewOutput(&fmt, aq_output_cb, NULL, NULL, NULL, 0, &aq);
+    if (st != noErr) {
+        fprintf(stderr, "idrex_audio: AudioQueueNewOutput failed (%d); falling back to --no-output\n", (int)st);
+        *no_output_ptr = 1;
+        return NULL;
+    }
+    for (int i = 0; i < NUM_AQ_BUFFERS; i++) {
+        AudioQueueBufferRef abuf = NULL;
+        if (AudioQueueAllocateBuffer(aq, CHUNK_BYTES, &abuf) == noErr && abuf) {
+            memset(abuf->mAudioData, 0, CHUNK_BYTES);
+            abuf->mAudioDataByteSize = CHUNK_BYTES;
+            AudioQueueEnqueueBuffer(aq, abuf, 0, NULL);
+        }
+    }
+    AudioQueueStart(aq, NULL);
+    return aq;
 }
 
 int main(int argc, char **argv) {
@@ -178,6 +211,9 @@ int main(int argc, char **argv) {
     int port = 1993;
     int buffer_ms = 70;
     double duration_s = 0.0;
+    double connect_timeout_s = 0.0;
+    int connect_timeout_set = 0;
+    int exit_on_eof = 0;
     int no_output = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -191,6 +227,12 @@ int main(int argc, char **argv) {
             if (buffer_ms > 500) buffer_ms = 500;
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             duration_s = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--connect-timeout") == 0 && i + 1 < argc) {
+            connect_timeout_s = atof(argv[++i]);
+            if (connect_timeout_s < 0.0) connect_timeout_s = 0.0;
+            connect_timeout_set = 1;
+        } else if (strcmp(argv[i], "--exit-on-eof") == 0) {
+            exit_on_eof = 1;
         } else if (strcmp(argv[i], "--no-output") == 0) {
             no_output = 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -202,45 +244,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (exit_on_eof && !connect_timeout_set) {
+        connect_timeout_s = 15.0;
+    }
+
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
+    signal(SIGHUP, handle_sig);
+    signal(SIGPIPE, SIG_IGN);
 
     g_target_frames = (size_t)((SAMPLE_RATE * buffer_ms) / 1000);
     g_max_frames = g_target_frames + (size_t)((SAMPLE_RATE * 60) / 1000);
 
     AudioQueueRef aq = NULL;
-    if (!no_output) {
-        AudioStreamBasicDescription fmt;
-        memset(&fmt, 0, sizeof(fmt));
-        fmt.mSampleRate = SAMPLE_RATE;
-        fmt.mFormatID = kAudioFormatLinearPCM;
-        fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
-        fmt.mFramesPerPacket = 1;
-        fmt.mChannelsPerFrame = CHANNELS;
-        fmt.mBitsPerChannel = 16;
-        fmt.mBytesPerFrame = BYTES_PER_FRAME;
-        fmt.mBytesPerPacket = BYTES_PER_FRAME;
 
-        OSStatus st = AudioQueueNewOutput(&fmt, aq_output_cb, NULL, NULL, NULL, 0, &aq);
-        if (st != noErr) {
-            fprintf(stderr, "idrex_audio: AudioQueueNewOutput failed (%d); falling back to --no-output\n", (int)st);
-            no_output = 1;
-            aq = NULL;
-        } else {
-            for (int i = 0; i < NUM_AQ_BUFFERS; i++) {
-                AudioQueueBufferRef abuf = NULL;
-                if (AudioQueueAllocateBuffer(aq, CHUNK_BYTES, &abuf) == noErr && abuf) {
-                    memset(abuf->mAudioData, 0, CHUNK_BYTES);
-                    abuf->mAudioDataByteSize = CHUNK_BYTES;
-                    AudioQueueEnqueueBuffer(aq, abuf, 0, NULL);
-                }
-            }
-            AudioQueueStart(aq, NULL);
-        }
-    }
-
-    fprintf(stderr, "[idrex_audio] target=%s:%d buffer=%dms output=%s\n",
-            host, port, buffer_ms, no_output ? "none" : "coreaudio");
+    fprintf(stderr, "[idrex_audio] target=%s:%d buffer=%dms output=%s exit_on_eof=%d\n",
+            host, port, buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
 
     double start_ms = now_ms();
     double last_report_ms = start_ms;
@@ -248,15 +267,24 @@ int main(int argc, char **argv) {
     uint8_t chunk[CHUNK_BYTES];
 
     int fd = -1;
+    int ever_received = 0;
     while (!g_stop) {
         double now = now_ms();
         if (duration_s > 0.0 && (now - start_ms) >= duration_s * 1000.0) break;
 
         if (fd < 0) {
+            if (connect_timeout_s > 0.0 && !ever_received &&
+                (now - start_ms) >= connect_timeout_s * 1000.0) {
+                break;
+            }
             fd = connect_tcp(host, port);
             if (fd < 0) {
                 usleep(100000);
                 continue;
+            }
+            if (exit_on_eof) {
+                struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             }
             last_pkt_ms = 0.0;
         }
@@ -265,7 +293,20 @@ int main(int argc, char **argv) {
         if (rc <= 0) {
             close(fd);
             fd = -1;
+            if (exit_on_eof && ever_received) {
+                break;
+            }
+            if (connect_timeout_s > 0.0 &&
+                (now_ms() - start_ms) >= connect_timeout_s * 1000.0) {
+                break;
+            }
+            usleep(100000);
             continue;
+        }
+
+        ever_received = 1;
+        if (!no_output && !aq) {
+            aq = start_coreaudio(&no_output);
         }
 
         double rx_ms = now_ms();

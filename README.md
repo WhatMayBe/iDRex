@@ -56,16 +56,16 @@ Flags: `--fps N` (default `35`), `--halfblock` (24-bit ANSI fallback), `--no-zli
 
 ## Audio (Experimental)
 
-Opt-in, zero-SDL 22.05 kHz stereo DMX SFX mixer running inside `idrex`, streamed out-of-band over Rex's tunnel (`com.superlogical.tunnel`) on `127.0.0.1:1994` (HTTP + WebSocket `AudioWorklet` player) and `127.0.0.1:1993` (raw TCP PCM for macOS `idrex_audio`). Launch via **`iDRex: Play with Audio…`** in the Command Palette, or:
+Opt-in, zero-SDL 22.05 kHz stereo DMX SFX mixer streamed out-of-band over Rex's tunnel (`com.superlogical.tunnel`). **`iDRex: Play with Audio…`** automatically uses the native macOS CoreAudio receiver (`idrex_audio`) on Mac—auto-forwarding remote servers and cleaning up both receiver and tunnel on exit—and falls back to the browser `AudioWorklet` player on iOS or clients without `idrex_audio`.
 
 ```sh
-# Browser AudioWorklet player (Mac + iOS, auto-forwarded by `rex open`):
-idrex --audio-open
-
-# Or native macOS CoreAudio receiver (zero browser tab):
+# Native macOS CoreAudio receiver (zero browser tab):
 idrex --audio
 # On your Mac (add `rex -S myhost forward new -L 1993:127.0.0.1:1993` if remote):
-idrex_audio --port 1993 --buffer-ms 70
+idrex_audio --port 1993 --buffer-ms 70 --exit-on-eof
+
+# Or browser AudioWorklet player (Mac + iOS, auto-forwarded by `rex open`):
+idrex --audio-open
 ```
 
 **Platform limitations:**
