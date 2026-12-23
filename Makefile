@@ -4,7 +4,7 @@ CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations \
             -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
             -Isrc -Ithird_party/doomgeneric/doomgeneric
 LDFLAGS  :=
-LIBS     := -lm -lz
+LIBS     := -lm -lz -lpthread
 
 OBJDIR         := build
 DOOM_DIR       := third_party/doomgeneric/doomgeneric
@@ -16,14 +16,14 @@ REX_CONFIG_DIR ?= $(HOME)/.config/rex
 COMMON_SRCS  := src/rex_tty.c src/kitty_gfx.c src/kitty_input.c src/rex_status.c
 COMMON_OBJS  := $(patsubst src/%.c,$(OBJDIR)/src/%.o,$(COMMON_SRCS))
 BENCH_OBJ    := $(OBJDIR)/src/rex_gfx_bench.o
-DOOM_REX_OBJ := $(OBJDIR)/src/doomgeneric_rex.o
+DOOM_REX_OBJ := $(OBJDIR)/src/doomgeneric_rex.o $(OBJDIR)/src/rex_sound.o $(OBJDIR)/src/rex_audio_srv.o
 
 # Non-SDL upstream doomgeneric sources (omitting doomgeneric_xlib.c).
 DOOM_OBJS_NAMES := \
 	dummy.o am_map.o doomdef.o doomstat.o dstrings.o d_event.o d_items.o \
 	d_iwad.o d_loop.o d_main.o d_mode.o d_net.o f_finale.o f_wipe.o \
 	g_game.o hu_lib.o hu_stuff.o info.o i_cdmus.o i_endoom.o i_joystick.o \
-	i_scale.o i_sound.o i_system.o i_timer.o memio.o m_argv.o m_bbox.o \
+	i_scale.o i_system.o i_timer.o memio.o m_argv.o m_bbox.o \
 	m_cheat.o m_config.o m_controls.o m_fixed.o m_menu.o m_misc.o \
 	m_random.o p_ceilng.o p_doors.o p_enemy.o p_floor.o p_inter.o \
 	p_lights.o p_map.o p_maputl.o p_mobj.o p_plats.o p_pspr.o p_saveg.o \
