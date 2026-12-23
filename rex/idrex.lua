@@ -32,8 +32,29 @@ local title_order = {
   ["hacx.wad"]      = 11,
 }
 
+local known_iwads = {
+  ["doom.wad"]      = true,
+  ["doomu.wad"]     = true,
+  ["doom1.wad"]     = true,
+  ["doom2.wad"]     = true,
+  ["tnt.wad"]       = true,
+  ["plutonia.wad"]  = true,
+  ["freedoom1.wad"] = true,
+  ["freedoom2.wad"] = true,
+  ["freedm.wad"]    = true,
+  ["chex.wad"]      = true,
+  ["hacx.wad"]      = true,
+}
+
+local shareware_iwads = {
+  ["doom1.wad"] = true,
+}
+
 local function sort_wads(wads)
   table.sort(wads, function(a, b)
+    local ap = a.is_pwad and 1 or 0
+    local bp = b.is_pwad and 1 or 0
+    if ap ~= bp then return ap < bp end
     local ra = title_order[a.filename:lower()] or 100
     local rb = title_order[b.filename:lower()] or 100
     if ra ~= rb then return ra < rb end
@@ -70,18 +91,22 @@ local function discover_wads_via_list_dir(ctx)
   end
 
   local dirs = {
-    "~/.local/share/idrex/wads",
-    "~/Library/Application Support/idrex/wads",
-    "/opt/homebrew/share/idrex/wads",
-    "/usr/local/share/idrex/wads",
+    { path = "~/.local/share/idrex/wads",                 is_pwad_dir = false },
+    { path = "~/.local/share/idrex/pwads",                is_pwad_dir = true  },
+    { path = "~/Library/Application Support/idrex/wads",  is_pwad_dir = false },
+    { path = "~/Library/Application Support/idrex/pwads", is_pwad_dir = true  },
+    { path = "/opt/homebrew/share/idrex/wads",            is_pwad_dir = false },
+    { path = "/opt/homebrew/share/idrex/pwads",           is_pwad_dir = true  },
+    { path = "/usr/local/share/idrex/wads",               is_pwad_dir = false },
+    { path = "/usr/local/share/idrex/pwads",              is_pwad_dir = true  },
   }
 
   local seen = {}
   local wads = {}
-  for _, dir in ipairs(dirs) do
+  for _, spec in ipairs(dirs) do
     local ok, res = pcall(rex.block.call, "com.superlogical.terminal", "list_dir", {
       block_id = bid,
-      path     = dir,
+      path     = spec.path,
       files    = true,
     })
     if ok and res and res.status == "ok" and res.path then
@@ -91,11 +116,13 @@ local function discover_wads_via_list_dir(ctx)
           if not seen[full] then
             seen[full] = true
             local lower = e.name:lower()
+            local is_pwad = spec.is_pwad_dir or (not known_iwads[lower])
             table.insert(wads, {
               id       = full,
               filename = e.name,
               title    = friendly_titles[lower] or e.name,
               subtitle = res.path,
+              is_pwad  = is_pwad,
             })
           end
         end
@@ -124,7 +151,7 @@ if [ -d "$data_dir" ]; then
 elif [ -d "$HOME" ]; then
   printf 'CWD:%s\n' "$HOME"
 fi
-for d in "$IDREX_WAD_DIR" "$DOOMWADDIR" "${XDG_DATA_HOME:-$HOME/.local/share}/idrex/wads" "$HOME/Library/Application Support/idrex/wads" "/opt/homebrew/share/idrex/wads" "/usr/local/share/idrex/wads"; do
+for d in "$IDREX_WAD_DIR" "$DOOMWADDIR" "${XDG_DATA_HOME:-$HOME/.local/share}/idrex/wads" "${XDG_DATA_HOME:-$HOME/.local/share}/idrex/pwads" "$HOME/Library/Application Support/idrex/wads" "$HOME/Library/Application Support/idrex/pwads" "/opt/homebrew/share/idrex/wads" "/opt/homebrew/share/idrex/pwads" "/usr/local/share/idrex/wads" "/usr/local/share/idrex/pwads"; do
   [ -n "$d" ] && [ -d "$d" ] || continue
   for f in "$d"/*.wad "$d"/*.WAD; do
     [ -f "$f" ] && [ -r "$f" ] && printf 'WAD:%s\n' "$f"
@@ -311,11 +338,14 @@ local function probe_session_host(bin_name)
       local dir, filename = wad_path:match("^(.*)/([^/]+)$")
       filename = filename or wad_path
       dir = dir or ""
+      local lower = filename:lower()
+      local is_pwad_dir = dir:lower():match("/pwads$") ~= nil
       table.insert(info.wads, {
         id       = wad_path,
         filename = filename,
-        title    = friendly_titles[filename:lower()] or filename,
+        title    = friendly_titles[lower] or filename,
         subtitle = dir,
+        is_pwad  = is_pwad_dir or (not known_iwads[lower]),
       })
     end
   end
@@ -409,46 +439,109 @@ rex.action{
   keywords    = "doom freedoom game idrex wad",
   args        = {
     wad  = "string?",
+    pwad = "string?",
     fps  = "integer?",
     logs = "boolean?",
   },
   run = function(ctx, args)
     local wad = args.wad
-    if wad == nil or wad == "" then
+    local pwad = args.pwad
+    local wads_by_id = {}
+
+    if (wad == nil or wad == "") and (pwad == nil or pwad == "") then
       local wads = discover_wads(ctx)
       if #wads > 1 then
         local items = {}
         for _, w in ipairs(wads) do
+          wads_by_id[w.id] = w
           table.insert(items, {
             id       = w.id,
             title    = w.title,
             subtitle = w.subtitle,
-            icon     = "package",
-            detail   = w.filename,
+            icon     = w.is_pwad and "code" or "package",
+            detail   = w.is_pwad and "PWAD" or w.filename,
           })
         end
         local picked = rex.ui.pick{
           title       = "iDRex — Choose Game",
-          placeholder = "Filter games (WADs)",
+          placeholder = "Filter games (WADs / PWADs)",
           items       = items,
         }
         if picked == nil then return end
-        wad = picked
+
+        local chosen = wads_by_id[picked]
+        if chosen and chosen.is_pwad then
+          pwad = chosen.id
+          wad = nil
+          local base_items = {
+            {
+              id       = "__auto__",
+              title    = "Auto-detect base IWAD",
+              subtitle = "Matches Doom 1 / Doom 2 maps (or runs standalone if IWAD)",
+              icon     = "star",
+            },
+          }
+          for _, w in ipairs(wads) do
+            if not w.is_pwad and not shareware_iwads[w.filename:lower()] then
+              table.insert(base_items, {
+                id       = w.id,
+                title    = w.title,
+                subtitle = w.subtitle,
+                icon     = "package",
+                detail   = w.filename,
+              })
+            end
+          end
+          local base = rex.ui.pick{
+            title       = "Base IWAD for " .. chosen.filename,
+            placeholder = "Choose base IWAD (or auto-detect)",
+            items       = base_items,
+          }
+          if base == nil then return end
+          if base == "__auto__" then
+            -- Let idrex inspect the 4-byte header: run standalone if IWAD,
+            -- or auto-promote to -file with a matching non-shareware base IWAD.
+            wad = pwad
+            pwad = nil
+          else
+            wad = base
+          end
+        else
+          wad = picked
+        end
       elseif #wads == 1 then
         wad = wads[1].id
       end
     end
 
     local chosen_title = nil
-    if wad ~= nil and wad ~= "" then
+    local pwad_list = {}
+    if pwad ~= nil and pwad ~= "" then
+      for entry in pwad:gmatch("[^,]+") do
+        local trimmed = entry:match("^%s*(.-)%s*$")
+        if trimmed ~= "" then
+          table.insert(pwad_list, trimmed)
+        end
+      end
+    end
+
+    if #pwad_list > 0 then
+      chosen_title = pwad_list[1]:match("([^/]+)$") or pwad_list[1]
+    elseif wad ~= nil and wad ~= "" then
       local fname = wad:match("([^/]+)$") or wad
-      chosen_title = friendly_titles[fname:lower()]
+      chosen_title = friendly_titles[fname:lower()] or fname
     end
 
     local extra = {}
     if args.fps ~= nil then
       table.insert(extra, "--fps")
       table.insert(extra, tostring(args.fps))
+    end
+    if #pwad_list > 0 then
+      table.insert(extra, "-file")
+      for _, f in ipairs(pwad_list) do
+        table.insert(extra, f)
+      end
     end
 
     local run_dir = args.logs and make_run_dir() or ""
