@@ -5,3 +5,5 @@ idrex
 third_party/
 wads/
 .DS_Store
+.default.cfg
+.savegame/
