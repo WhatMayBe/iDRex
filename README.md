@@ -6,6 +6,15 @@ Named as a nod to classic `IDDQD` / `IDKFA` cheat codes—`doomgeneric` supports
 
 Every milestone is committed in [Conventional Commit](https://www.conventionalcommits.org/) format with detailed explanations of *why* each decision was made—run `git log` to read through the design from the ground up.
 
+## Design Docs
+
+See [`docs/README.md`](docs/README.md) for concise deep-dives on each subsystem:
+
+- [01 — TTY & Runtime](docs/01_tty_and_runtime.md)
+- [02 — Video Rendering](docs/02_video_rendering.md)
+- [03 — Input & Rex Integration](docs/03_input_and_rex_integration.md)
+- [04 — Audio Streaming & A/V Sync](docs/04_audio_streaming_and_sync.md) *(audio code currently on `spike/audio`)*
+
 ## Architecture
 
 ```text
