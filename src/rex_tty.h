@@ -60,7 +60,7 @@ int rex_tty_consume_resize(rex_tty_size_t *out_size);
 int rex_tty_can_write(void);
 
 /*
- * Write all `len` bytes to tty_fd, retrying on EINTR/EAGAIN with poll(50ms).
+ * Write all `len` bytes to tty_fd, retrying on EINTR/EAGAIN with select(50ms).
  * Once a Kitty APC frame begins, it must be written completely — partial writes
  * leave the terminal parser stuck waiting for ST (ESC \).
  *

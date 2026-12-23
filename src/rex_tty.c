@@ -2,7 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
+#include <sys/select.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +67,30 @@ static void query_winsize(void) {
     }
 }
 
+/*
+ * Wait until `fd` is writable, up to `timeout_ms` (0 = non-blocking check).
+ * Uses select() rather than poll() because on macOS/XNU poll() on /dev/tty
+ * returns POLLNVAL (0x20) instead of POLLOUT, which would drop every frame.
+ */
+static int wait_writable(int fd, int timeout_ms) {
+    if (fd < 0 || fd >= FD_SETSIZE) return -1;
+    for (;;) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        int rc = select(fd + 1, NULL, &wfds, NULL, &tv);
+        if (rc < 0 && errno == EINTR) {
+            if (timeout_ms == 0) return 0;
+            continue;
+        }
+        if (rc > 0 && FD_ISSET(fd, &wfds)) return 1;
+        return rc < 0 ? -1 : 0;
+    }
+}
+
 static void write_best_effort(int fd, const char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -76,8 +100,7 @@ static void write_best_effort(int fd, const char *data, size_t len) {
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfd = {fd, POLLOUT, 0};
-            if (poll(&pfd, 1, 20) <= 0) break;
+            if (wait_writable(fd, 20) <= 0) break;
         } else {
             break;
         }
@@ -230,10 +253,7 @@ int rex_tty_consume_resize(rex_tty_size_t *out_size) {
 }
 
 int rex_tty_can_write(void) {
-    if (g_tty_fd < 0) return 0;
-    struct pollfd pfd = {g_tty_fd, POLLOUT, 0};
-    int rc = poll(&pfd, 1, 0);
-    return (rc > 0 && (pfd.revents & POLLOUT) != 0) ? 1 : 0;
+    return wait_writable(g_tty_fd, 0) == 1 ? 1 : 0;
 }
 
 int rex_tty_write_all(const void *buf, size_t len) {
@@ -247,10 +267,7 @@ int rex_tty_write_all(const void *buf, size_t len) {
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfd = {g_tty_fd, POLLOUT, 0};
-            int rc = poll(&pfd, 1, 50);
-            if (rc < 0 && errno == EINTR) continue;
-            if (rc == 0) continue;
+            int rc = wait_writable(g_tty_fd, 50);
             if (rc < 0) return -1;
         } else {
             return -1;
