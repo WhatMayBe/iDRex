@@ -1,6 +1,6 @@
 CC       := clang
 CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations \
-            -Wno-pointer-sign -Wno-format-security \
+            -Wno-pointer-sign -Wno-format-security -D_DEFAULT_SOURCE \
             -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
             -Isrc -Ithird_party/doomgeneric/doomgeneric
 LDFLAGS  :=
