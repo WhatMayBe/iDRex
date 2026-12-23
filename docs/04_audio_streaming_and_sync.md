@@ -1,6 +1,6 @@
 # 04 — Audio Streaming and A/V Sync
 
-> **Status:** Audio streaming currently lives on the `spike/audio` branch/worktree (`../spike-audio/`) and has **not** yet been merged into `main`. All code references below point to files on `spike/audio` (e.g. [src/rex_sound.c](../../spike-audio/src/rex_sound.c)).
+> **Status:** Audio streaming currently lives on the `spike/audio` branch/worktree (`../spike-audio/`) and has **not** yet been merged into `main`. All code references below point to files on `spike/audio` (e.g. [src/rex_sound.c](https://github.com/WhatMayBe/iDRex/blob/spike/audio/src/rex_sound.c)).
 
 ## 1. Why Audio Runs Out-of-Band
 
@@ -26,7 +26,7 @@ Rex 1.0.1 has no PTY escape sequence for audio and no native audio block type. T
 
 ## 2. Shared Server-Side Producer
 
-Both playback paths share one server-side audio engine ([src/rex_sound.h](../../spike-audio/src/rex_sound.h), [src/rex_sound.c](../../spike-audio/src/rex_sound.c), [src/rex_audio_srv.h](../../spike-audio/src/rex_audio_srv.h), [src/rex_audio_srv.c](../../spike-audio/src/rex_audio_srv.c)):
+Both playback paths share one server-side audio engine ([src/rex_sound.h](https://github.com/WhatMayBe/iDRex/blob/spike/audio/src/rex_sound.h), [src/rex_sound.c](https://github.com/WhatMayBe/iDRex/blob/spike/audio/src/rex_sound.c), [src/rex_audio_srv.h](https://github.com/WhatMayBe/iDRex/blob/spike/audio/src/rex_audio_srv.h), [src/rex_audio_srv.c](https://github.com/WhatMayBe/iDRex/blob/spike/audio/src/rex_audio_srv.c)):
 
 - **Zero SDL dependencies:** Replaces upstream `i_sound.o` directly (skipping its unused `#include <SDL_mixer.h>`) with zero edits to `third_party/doomgeneric`.
 - **DMX SFX decoding:** `decode_dmx_lump()` parses Doom format-`0x0003` lumps, strips the 16-byte DMX lead and trail padding (`data + 24`, `length - 32`), converts unsigned 8-bit mono (center `128`) to signed 16-bit PCM, and linearly resamples to 22,050 Hz (`REX_AUDIO_RATE`).
@@ -42,7 +42,7 @@ Both playback paths share one server-side audio engine ([src/rex_sound.h](../../
 | Dimension | Spike A — Browser (`rex open`) | Spike B — Native macOS (`rex forward`) |
 |---|---|---|
 | **Transport / port** | HTTP + WebSocket on `127.0.0.1:1994` (`REX_AUDIO_DEFAULT_WS_PORT`) | Raw TCP S16LE PCM on `127.0.0.1:1993` (`REX_AUDIO_DEFAULT_PCM_PORT`) |
-| **Player** | Self-contained HTML page (`GET /`) + **AudioWorklet** (`PcmRingProcessor` — a dedicated browser audio thread) with linear resampling to device rate | [src/idrex_audio.c](../../spike-audio/src/idrex_audio.c) using macOS `AudioToolbox` `AudioQueueNewOutput` (3 × 20 ms buffers, 1 s ring buffer) |
+| **Player** | Self-contained HTML page (`GET /`) + **AudioWorklet** (`PcmRingProcessor` — a dedicated browser audio thread) with linear resampling to device rate | [src/idrex_audio.c](https://github.com/WhatMayBe/iDRex/blob/spike/audio/src/idrex_audio.c) using macOS `AudioToolbox` `AudioQueueNewOutput` (3 × 20 ms buffers, 1 s ring buffer) |
 | **Default jitter buffer** | `70 ms` (live UI slider `40–160 ms`) | `70 ms` (`--buffer-ms 70`, configurable `20–500 ms`) |
 | **Current latency budget** | ~20 ms mix + ~5–20 ms WS/tunnel + 70 ms buf + ~10–15 ms browser out ≈ **105–125 ms** | ~20 ms mix + ~5–15 ms tunnel + 70 ms buf + ~20 ms AudioQueue ≈ **115 ms** |
 | **Setup ergonomics** | Zero client install; `idrex --audio-open` invokes `rex open`. Needs 1 tab + 1 click on **Start Audio** (browser autoplay policy). | Zero browser tab; requires `rex forward new -L 1993:127.0.0.1:1993` + `./idrex_audio`. |
@@ -53,7 +53,7 @@ Both playback paths share one server-side audio engine ([src/rex_sound.h](../../
 
 ## 4. Empirical Benchmarks & Recommendation
 
-Measured over 5-second windows against live Freedoom E1M6 combat (4–8 active voices, `0` server-side drops). See [docs/audio-spike.md](../../spike-audio/docs/audio-spike.md) on `spike/audio` for full commands.
+Measured over 5-second windows against live Freedoom E1M6 combat (4–8 active voices, `0` server-side drops). See [docs/audio-spike.md](https://github.com/WhatMayBe/iDRex/blob/spike/audio/docs/audio-spike.md) on `spike/audio` for full commands.
 
 ### Local (`127.0.0.1`)
 
