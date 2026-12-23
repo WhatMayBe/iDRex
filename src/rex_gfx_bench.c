@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BENCH_W 320
@@ -18,11 +19,34 @@ static int g_move_down = 0;
 static int g_move_left = 0;
 static int g_move_right = 0;
 
+static void format_wall_time(char *buf, size_t cap, int with_ms) {
+    struct timespec ts;
+    struct tm tm_now;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    localtime_r(&ts.tv_sec, &tm_now);
+    if (with_ms) {
+        snprintf(
+            buf,
+            cap,
+            "%02d:%02d:%02d.%03ld",
+            tm_now.tm_hour,
+            tm_now.tm_min,
+            tm_now.tm_sec,
+            ts.tv_nsec / 1000000L
+        );
+    } else {
+        snprintf(buf, cap, "%02d:%02d:%02d", tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+    }
+}
+
 static void on_key_debug(int pressed, unsigned char doom_key, uint32_t raw_cp, const char *src) {
     if (rex_tty_log_enabled()) {
+        char ts[16];
+        format_wall_time(ts, sizeof(ts), 1);
         fprintf(
             stderr,
-            "[key] %s doom=0x%02x raw=%u src=%s\n",
+            "%s [key] %s doom=0x%02x raw=%u src=%s\n",
+            ts,
             pressed ? "DOWN" : "UP  ",
             doom_key,
             raw_cp,
@@ -132,10 +156,15 @@ int main(int argc, char **argv) {
 
     rex_tty_size_t sz = rex_tty_get_size();
     const char *mode_name = use_halfblock ? "halfblock" : (use_zlib ? "kitty+zlib" : "kitty+raw");
+    const char *expected_wire = use_halfblock ? "~50-200KB" : (use_zlib ? "~10-65KB" : "~250KB");
+    double budget_ms = 1000.0 / (double)target_fps;
     if (rex_tty_log_enabled()) {
+        char ts[16];
+        format_wall_time(ts, sizeof(ts), 0);
         fprintf(
             stderr,
-            "[bench] start mode=%s burst=%d duration=%.2fs target_fps=%d term=%dx%d px=%dx%d\n",
+            "%s [bench] start mode=%s burst=%d duration=%.2fs target_fps=%d term=%dx%d px=%dx%d\n",
+            ts,
             mode_name,
             burst_mode,
             duration_s,
@@ -144,6 +173,30 @@ int main(int argc, char **argv) {
             sz.rows,
             sz.xpixel,
             sz.ypixel
+        );
+        if (burst_mode) {
+            fprintf(
+                stderr,
+                "%s [bench] target: unthrottled burst | expected (%s): >200 fps local, wire %s, drop=0\n",
+                ts,
+                mode_name,
+                expected_wire
+            );
+        } else {
+            fprintf(
+                stderr,
+                "%s [bench] target: %d fps (budget %.1fms/frame) | expected (%s): wire %s, enc <5ms, wr <3ms, drop=0\n",
+                ts,
+                target_fps,
+                budget_ms,
+                mode_name,
+                expected_wire
+            );
+        }
+        fprintf(
+            stderr,
+            "%s [bench] controls: WASD/Arrows move box | Esc or Ctrl+Q quits (closes both panes)\n",
+            ts
         );
     }
 
@@ -207,9 +260,12 @@ int main(int argc, char **argv) {
                 last_draw_rows = st.draw_rows;
                 last_origin_col = st.origin_col;
                 last_origin_row = st.origin_row;
+                char ts[16];
+                format_wall_time(ts, sizeof(ts), 0);
                 fprintf(
                     stderr,
-                    "[bench] rect=%dx%d@%d,%d\n",
+                    "%s [bench] rect=%dx%d@%d,%d\n",
+                    ts,
                     st.draw_cols,
                     st.draw_rows,
                     st.origin_col,
@@ -242,19 +298,53 @@ int main(int argc, char **argv) {
             rex_status_update(rex_tty_fd(), "working", -1, status_msg);
 
             if (rex_tty_log_enabled()) {
-                fprintf(
-                    stderr,
-                    "[bench] fps=%.1f sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms\n",
-                    fps,
-                    (unsigned long long)iv.sent,
-                    (unsigned long long)iv.skipped,
-                    (unsigned long long)iv.dropped,
-                    avg_wire_kb,
-                    rate_kbs,
-                    avg_enc_ms,
-                    avg_wr_ms,
-                    max_ms
-                );
+                char ts[16];
+                format_wall_time(ts, sizeof(ts), 0);
+                const char *badge = "OK";
+                if (burst_mode) {
+                    if (iv.dropped > 0 || fps < 100.0) badge = "SLOW";
+                } else {
+                    if (iv.dropped > 0 || fps < (double)target_fps * 0.90) {
+                        badge = "SLOW";
+                    } else if (max_ms > budget_ms) {
+                        badge = "SPIKE";
+                    }
+                }
+                if (burst_mode) {
+                    fprintf(
+                        stderr,
+                        "%s [bench] [%-5s] fps=%.1f sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms\n",
+                        ts,
+                        badge,
+                        fps,
+                        (unsigned long long)iv.sent,
+                        (unsigned long long)iv.skipped,
+                        (unsigned long long)iv.dropped,
+                        avg_wire_kb,
+                        rate_kbs,
+                        avg_enc_ms,
+                        avg_wr_ms,
+                        max_ms
+                    );
+                } else {
+                    fprintf(
+                        stderr,
+                        "%s [bench] [%-5s] fps=%.1f/%d sent=%llu skip=%llu drop=%llu wire=%.1fKB (%.0fKB/s) enc=%.2fms wr=%.2fms max=%.2fms/%.1fms\n",
+                        ts,
+                        badge,
+                        fps,
+                        target_fps,
+                        (unsigned long long)iv.sent,
+                        (unsigned long long)iv.skipped,
+                        (unsigned long long)iv.dropped,
+                        avg_wire_kb,
+                        rate_kbs,
+                        avg_enc_ms,
+                        avg_wr_ms,
+                        max_ms,
+                        budget_ms
+                    );
+                }
             }
         }
     }
@@ -272,9 +362,15 @@ done:
         double avg_wr_ms = st.frames_sent ? ((double)st.total_write_us / (double)st.frames_sent / 1000.0) : 0.0;
         double max_ms = (double)st.max_frame_us / 1000.0;
         if (rex_tty_log_enabled()) {
+            char ts[16];
+            format_wall_time(ts, sizeof(ts), 0);
+            int ok = (st.frames_dropped == 0) &&
+                     (burst_mode ? (avg_fps >= 100.0) : (avg_fps >= (double)target_fps * 0.90));
             fprintf(
                 stderr,
-                "[bench] SUMMARY mode=%s elapsed=%.2fs sent=%llu skip=%llu drop=%llu avg_fps=%.1f avg_payload=%.1fKB avg_wire=%.1fKB throughput=%.2fMB/s avg_enc=%.2fms avg_wr=%.2fms max=%.2fms\n",
+                "%s [bench] [%s] SUMMARY mode=%s elapsed=%.2fs sent=%llu skip=%llu drop=%llu avg_fps=%.1f avg_payload=%.1fKB avg_wire=%.1fKB throughput=%.2fMB/s avg_enc=%.2fms avg_wr=%.2fms max=%.2fms\n",
+                ts,
+                ok ? "OK" : "WARN",
                 mode_name,
                 (double)elapsed_ms / 1000.0,
                 (unsigned long long)st.frames_sent,
