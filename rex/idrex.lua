@@ -42,21 +42,24 @@ for d in "$IDREX_WAD_DIR" "$DOOMWADDIR" "${XDG_DATA_HOME:-$HOME/.local/share}/id
 done
 ]]
 
+local run_seq = 0
+local function make_run_dir()
+  run_seq = run_seq + 1
+  return string.format("/tmp/idrex_run_%d_%d", os.time(), run_seq)
+end
+
 -- Universal POSIX launcher executed inside the target Rex block so $HOME,
 -- binaries, data_dir, and bare WAD names always resolve on the session's host
 -- (local OR remote) without leaking client Mac paths.
+-- When run_dir is non-empty, couples this pane's lifecycle to its sibling log
+-- pane via PID files and a sentinel flag so closing either pane closes both.
 local launch_script = [[
 bin="$1"; shift
-log_path="$1"; shift
+run_dir="$1"; shift
 wad_arg="$1"; shift
 
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/idrex"
 [ -d "$data_dir" ] && cd "$data_dir"
-
-if [ -n "$log_path" ]; then
-  : > "$log_path"
-  exec 2> "$log_path"
-fi
 
 resolved_wad=""
 if [ -n "$wad_arg" ]; then
@@ -79,11 +82,109 @@ for p in "$HOME/.local/bin/$bin" "/opt/homebrew/bin/$bin" "/usr/local/bin/$bin";
   fi
 done
 
-if [ -n "$resolved_wad" ]; then
-  exec "$exe" "$@" -iwad "$resolved_wad"
-else
-  exec "$exe" "$@"
+if [ -z "$run_dir" ]; then
+  if [ -n "$resolved_wad" ]; then
+    exec "$exe" "$@" -iwad "$resolved_wad"
+  else
+    exec "$exe" "$@"
+  fi
 fi
+
+mkdir -p "$run_dir"
+log_file="$run_dir/output.log"
+self_pid_file="$run_dir/game.pid"
+peer_pid_file="$run_dir/log.pid"
+closed_flag="$run_dir/closed"
+
+[ -f "$closed_flag" ] && exit 0
+: > "$log_file"
+exec 2> "$log_file"
+echo $$ > "$self_pid_file"
+
+child=""
+cleaned=0
+cleanup() {
+  [ "$cleaned" = "1" ] && return
+  cleaned=1
+  : > "$closed_flag" 2>/dev/null || true
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  if [ -f "$peer_pid_file" ]; then
+    peer_pid="$(cat "$peer_pid_file" 2>/dev/null)"
+    if [ -n "$peer_pid" ]; then
+      kill -TERM "$peer_pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$self_pid_file"
+  if [ ! -f "$peer_pid_file" ]; then
+    rm -rf "$run_dir"
+  fi
+}
+
+trap 'peer_closed=1; cleanup; exit 0' HUP INT TERM
+trap 'cleanup' EXIT
+peer_closed=0
+
+if [ -n "$resolved_wad" ]; then
+  "$exe" "$@" -iwad "$resolved_wad" < /dev/tty &
+else
+  "$exe" "$@" < /dev/tty &
+fi
+child=$!
+
+wait "$child"
+rc=$?
+cleanup
+if [ "$peer_closed" = "1" ] || [ "$rc" -eq 0 ]; then
+  exit 0
+fi
+exit "$rc"
+]]
+
+local log_script = [[
+run_dir="$1"
+mkdir -p "$run_dir"
+log_file="$run_dir/output.log"
+self_pid_file="$run_dir/log.pid"
+peer_pid_file="$run_dir/game.pid"
+closed_flag="$run_dir/closed"
+
+[ -f "$closed_flag" ] && exit 0
+touch "$log_file"
+echo $$ > "$self_pid_file"
+
+tail_pid=""
+cleaned=0
+cleanup() {
+  [ "$cleaned" = "1" ] && return
+  cleaned=1
+  : > "$closed_flag" 2>/dev/null || true
+  if [ -n "$tail_pid" ]; then
+    kill -TERM "$tail_pid" 2>/dev/null || true
+    wait "$tail_pid" 2>/dev/null || true
+  fi
+  if [ -f "$peer_pid_file" ]; then
+    peer_pid="$(cat "$peer_pid_file" 2>/dev/null)"
+    if [ -n "$peer_pid" ]; then
+      kill -TERM "$peer_pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$self_pid_file"
+  if [ ! -f "$peer_pid_file" ]; then
+    rm -rf "$run_dir"
+  fi
+}
+
+trap 'cleanup; exit 0' HUP INT TERM
+trap 'cleanup' EXIT
+
+tail -n +1 -F "$log_file" &
+tail_pid=$!
+wait "$tail_pid"
+cleanup
+exit 0
 ]]
 
 local function has_exec_session()
@@ -139,11 +240,11 @@ local function probe_session_host(bin_name)
   return info
 end
 
-local function make_launch_command(bin_name, log_path, wad_arg, extra_args)
+local function make_launch_command(bin_name, run_dir, wad_arg, extra_args)
   local cmd = {
     "/bin/sh", "-c", launch_script, "_",
     bin_name,
-    log_path or "",
+    run_dir or "",
     wad_arg or "",
   }
   if extra_args then
@@ -154,12 +255,12 @@ local function make_launch_command(bin_name, log_path, wad_arg, extra_args)
   return cmd
 end
 
-local function make_log_block(log_path)
+local function make_log_block(run_dir)
   return rex.layout.block{
     flavor  = "com.superlogical.terminal.shell",
     options = {
       shell   = "none",
-      command = { "/bin/sh", "-c", 'touch "$1" && exec tail -n +1 -F "$1"', "_", log_path },
+      command = { "/bin/sh", "-c", log_script, "_", run_dir },
     },
   }
 end
@@ -209,18 +310,18 @@ rex.action{
       table.insert(extra, tostring(args.fps))
     end
 
-    local log_path = args.logs and "/tmp/idrex.log" or ""
+    local run_dir = args.logs and make_run_dir() or ""
     local game_block = rex.layout.block{
       flavor  = "com.superlogical.terminal.shell",
       options = {
         shell   = "none",
-        command = make_launch_command("idrex", log_path, wad, extra),
+        command = make_launch_command("idrex", run_dir, wad, extra),
       },
     }
 
     local layout
     if args.logs then
-      layout = rex.layout.horizontal(0.75, game_block, make_log_block(log_path))
+      layout = rex.layout.horizontal(0.75, game_block, make_log_block(run_dir))
     else
       layout = game_block
     end
@@ -262,19 +363,19 @@ rex.action{
       table.insert(extra, "--no-zlib")
     end
 
-    local log_path = "/tmp/idrex_bench.log"
+    local run_dir = make_run_dir()
     local bench_block = rex.layout.block{
       flavor  = "com.superlogical.terminal.shell",
       options = {
         shell   = "none",
-        command = make_launch_command("rex_gfx_bench", log_path, nil, extra),
+        command = make_launch_command("rex_gfx_bench", run_dir, nil, extra),
       },
     }
 
     rex.session.new_window{
       window_label = "iDRex Bench",
       focus        = true,
-      layout       = rex.layout.horizontal(0.68, bench_block, make_log_block(log_path)),
+      layout       = rex.layout.horizontal(0.68, bench_block, make_log_block(run_dir)),
     }
   end,
 }
