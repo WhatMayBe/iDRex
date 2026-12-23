@@ -152,3 +152,11 @@ Omit `--burst` to run interactively and test WASD/arrow key press+release events
 | Weapons | `1`–`7` |
 | Menu / Pause | `Esc` / `Enter` |
 | Quit cleanly | `Ctrl+Q` or `Ctrl+C` |
+
+## Audio Spike (`spike/audio`)
+
+This worktree adds opt-in 22.05 kHz stereo SFX streaming over Rex's
+`com.superlogical.tunnel` with both a zero-install browser `AudioWorklet`
+player (`--audio-open`) and a native macOS CoreAudio receiver (`idrex_audio`).
+See [`docs/audio-spike.md`](docs/audio-spike.md) for architecture details,
+local vs `jd-m2-14` jitter benchmarks, and usage commands.
