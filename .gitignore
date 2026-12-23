@@ -1,0 +1,7 @@
+build/
+rex_gfx_bench
+idrex
+*.log
+third_party/
+wads/
+.DS_Store
