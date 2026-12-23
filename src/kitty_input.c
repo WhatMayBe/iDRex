@@ -10,6 +10,7 @@
 
 #define KEY_QUEUE_SIZE 128
 #define READ_BUF_SIZE 2048
+#define MAX_HELD_KEYS 32
 #define MAX_LEGACY_ACTIVE 16
 #define LEGACY_AUTO_RELEASE_MS 120
 
@@ -17,6 +18,12 @@ typedef struct {
     int pressed;
     unsigned char key;
 } key_event_t;
+
+typedef struct {
+    uint32_t phys_id;
+    unsigned char doom_key;
+    int active;
+} held_key_t;
 
 typedef struct {
     unsigned char doom_key;
@@ -31,6 +38,8 @@ static unsigned int g_write_idx = 0;
 static char g_read_buf[READ_BUF_SIZE];
 static size_t g_read_len = 0;
 
+static held_key_t g_held_keys[MAX_HELD_KEYS];
+static uint8_t g_doom_refcount[256];
 static legacy_key_t g_legacy_active[MAX_LEGACY_ACTIVE];
 static int g_quit_requested = 0;
 static kitty_input_debug_cb g_debug_cb = NULL;
@@ -111,6 +120,59 @@ static unsigned char map_codepoint_to_doom(uint32_t cp) {
     }
 }
 
+/*
+ * Track each physical key independently and refcount its mapped Doom key.
+ * Multiple physical keys share a Doom binding (e.g. W and Up -> KEY_UPARROW,
+ * F and Ctrl -> KEY_FIRE, E and Space -> KEY_USE), so releasing one alias must
+ * not send key-up to Doom while the other alias is still held.
+ */
+static void handle_physical_key(int pressed, uint32_t phys_id, unsigned char doom_key, uint32_t raw_cp, const char *src) {
+    if (doom_key == 0) return;
+
+    if (pressed) {
+        int free_slot = -1;
+        for (int i = 0; i < MAX_HELD_KEYS; i++) {
+            if (g_held_keys[i].active && g_held_keys[i].phys_id == phys_id) {
+                return; /* Duplicate press while physical key is already held. */
+            }
+            if (!g_held_keys[i].active && free_slot < 0) {
+                free_slot = i;
+            }
+        }
+        if (free_slot >= 0) {
+            g_held_keys[free_slot].phys_id = phys_id;
+            g_held_keys[free_slot].doom_key = doom_key;
+            g_held_keys[free_slot].active = 1;
+        }
+        if (g_doom_refcount[doom_key] == 0) {
+            g_doom_refcount[doom_key] = 1;
+            push_event(1, doom_key, raw_cp, src);
+        } else if (g_doom_refcount[doom_key] < 255) {
+            g_doom_refcount[doom_key]++;
+        }
+    } else {
+        int found = 0;
+        for (int i = 0; i < MAX_HELD_KEYS; i++) {
+            if (g_held_keys[i].active && g_held_keys[i].phys_id == phys_id) {
+                unsigned char prev_dk = g_held_keys[i].doom_key;
+                g_held_keys[i].active = 0;
+                found = 1;
+                if (g_doom_refcount[prev_dk] > 0) {
+                    g_doom_refcount[prev_dk]--;
+                }
+                if (g_doom_refcount[prev_dk] == 0) {
+                    push_event(0, prev_dk, raw_cp, src);
+                }
+                break;
+            }
+        }
+        /* If a key was already held before launch, avoid leaving Doom stuck. */
+        if (!found && g_doom_refcount[doom_key] == 0) {
+            push_event(0, doom_key, raw_cp, src);
+        }
+    }
+}
+
 static void record_legacy_key(unsigned char doom_key, uint32_t raw_cp) {
     uint64_t now = rex_tty_now_ms();
     int free_slot = -1;
@@ -128,7 +190,7 @@ static void record_legacy_key(unsigned char doom_key, uint32_t raw_cp) {
         g_legacy_active[free_slot].last_seen_ms = now;
         g_legacy_active[free_slot].active = 1;
     }
-    push_event(1, doom_key, raw_cp, "legacy");
+    handle_physical_key(1, (3U << 24) | (uint32_t)doom_key, doom_key, raw_cp, "legacy");
 }
 
 static void expire_legacy_keys(void) {
@@ -138,7 +200,7 @@ static void expire_legacy_keys(void) {
             now - g_legacy_active[i].last_seen_ms >= LEGACY_AUTO_RELEASE_MS) {
             unsigned char dk = g_legacy_active[i].doom_key;
             g_legacy_active[i].active = 0;
-            push_event(0, dk, 0, "legacy_timeout");
+            handle_physical_key(0, (3U << 24) | (uint32_t)dk, dk, 0, "legacy_timeout");
         }
     }
 }
@@ -217,7 +279,9 @@ static void handle_csi_sequence(const char *params, size_t param_len, char final
         }
         unsigned char dk = map_codepoint_to_doom(code);
         if (dk) {
-            push_event(pressed, dk, code, "kitty_u");
+            uint32_t norm_cp = (code >= 'A' && code <= 'Z') ? (code + 32U) : code;
+            uint32_t phys_id = (1U << 24) | norm_cp;
+            handle_physical_key(pressed, phys_id, dk, code, "kitty_u");
         }
         return;
     }
@@ -261,7 +325,9 @@ static void handle_csi_sequence(const char *params, size_t param_len, char final
     }
 
     if (dk) {
-        push_event(pressed, dk, code, "kitty_csi");
+        uint32_t phys_id = (2U << 24) | ((uint32_t)(unsigned char)final_ch << 16) |
+                           (final_ch == '~' ? code : 0U);
+        handle_physical_key(pressed, phys_id, dk, code, "kitty_csi");
     }
 }
 
@@ -270,6 +336,8 @@ void kitty_input_init(void) {
     g_write_idx = 0;
     g_read_len = 0;
     g_quit_requested = 0;
+    memset(g_held_keys, 0, sizeof(g_held_keys));
+    memset(g_doom_refcount, 0, sizeof(g_doom_refcount));
     memset(g_legacy_active, 0, sizeof(g_legacy_active));
 }
 

@@ -25,9 +25,12 @@ static rex_tty_size_t g_cached_size = {80, 24, 0, 0};
  * Escape sequences sent to enter and exit "game mode" on /dev/tty:
  *   CSI ? 1049 h/l   alternate screen buffer (keeps shell scrollback intact)
  *   CSI ? 25 l/h     hide / restore text cursor
- *   CSI > 3 u        push Kitty keyboard mode:
+ *   CSI > 11 u       push Kitty keyboard mode:
  *                      bit 0 (1) = disambiguate escape codes
  *                      bit 1 (2) = report press / repeat / release events
+ *                      bit 3 (8) = report all keys as escape codes (required
+ *                                  so plain WASD and standalone Ctrl/Shift/Alt
+ *                                  emit key-release instead of legacy bytes)
  *   CSI < u          pop Kitty keyboard mode back to shell default
  *   APC G a=d ...    delete image slot i=1 quietly (q=2)
  *   OSC 7501         clear tab-bar / session-picker status to "done"
@@ -35,7 +38,7 @@ static rex_tty_size_t g_cached_size = {80, 24, 0, 0};
 static const char k_enter_seq[] =
     "\x1b[?1049h"
     "\x1b[?25l"
-    "\x1b[>3u"
+    "\x1b[>11u"
     "\x1b[2J\x1b[H";
 
 static const char k_exit_seq[] =
