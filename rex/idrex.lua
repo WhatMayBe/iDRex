@@ -801,9 +801,8 @@ local function run_idrex_play(ctx, args)
   end
 
   local win, err = rex.session.new_window{
-    window_label = chosen_title and ("iDRex — " .. chosen_title) or "iDRex",
-    focus        = true,
-    layout       = layout,
+    focus  = true,
+    layout = layout,
   }
   if err ~= nil then error(err, 0) end
   if native_audio then
@@ -995,10 +994,17 @@ local function find_running_idrex_blocks(ctx)
         end
 
         if pid then
+          local label = w.label or "iDRex"
+          local ok_title, tres = pcall(rex.block.call, "com.superlogical.terminal", "title", {
+            block_id = b.block_id,
+          })
+          if ok_title and type(tres) == "table" and type(tres.title) == "string" and tres.title ~= "" then
+            label = tres.title
+          end
           table.insert(results, {
             block_id     = b.block_id,
             window_id    = w.window_id,
-            window_label = w.label or "iDRex",
+            window_label = label,
             pid          = pid,
             proc_name    = proc_name or "idrex",
             status_msg   = status_msg,

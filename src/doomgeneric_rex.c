@@ -36,39 +36,110 @@ static uint64_t g_start_ms = 0;
 static uint64_t g_last_log_ms = 0;
 static uint64_t g_next_frame_ms = 0;
 static double g_last_fps = 0.0;
+static char g_game_title[128] = "";
+static char g_last_osc_title[192] = "";
+static uint64_t g_last_title_ms = 0;
+
+static void format_map_name(char *buf, size_t size) {
+    if (gamemode == commercial) {
+        snprintf(buf, size, "MAP%02d", gamemap);
+    } else {
+        snprintf(buf, size, "E%dM%d", gameepisode, gamemap);
+    }
+}
+
+static void format_game_state(
+    char *buf,
+    size_t size,
+    int *out_progress,
+    const char **out_state
+) {
+    int progress = -1;
+    const char *state = "idle";
+
+    if (gamestate == GS_LEVEL && demoplayback) {
+        char map[16];
+        format_map_name(map, sizeof(map));
+        snprintf(buf, size, "Demo (%s)", map);
+    } else if (gamestate == GS_LEVEL && consoleplayer >= 0 && consoleplayer < MAXPLAYERS) {
+        char map[16];
+        format_map_name(map, sizeof(map));
+
+        int hp = players[consoleplayer].health;
+        int armor = players[consoleplayer].armorpoints;
+        int kills = players[consoleplayer].killcount;
+        int clamped_hp = hp < 0 ? 0 : (hp > 100 ? 100 : hp);
+        progress = clamped_hp;
+
+        if (hp <= 0) {
+            progress = 0;
+            state = "blocked";
+            snprintf(buf, size, "%s · Dead", map);
+        } else if (paused) {
+            state = "idle";
+            snprintf(buf, size, "%s · Paused", map);
+        } else if (menuactive) {
+            state = "idle";
+            snprintf(buf, size, "%s · Menu", map);
+        } else {
+            state = "working";
+            int n = snprintf(buf, size, "%s · %d HP", map, hp);
+            if (armor > 0 && n > 0 && (size_t)n < size) {
+                n += snprintf(buf + n, size - (size_t)n, " · %d AP", armor);
+            }
+            if (totalkills > 0 && n > 0 && (size_t)n < size) {
+                snprintf(buf + n, size - (size_t)n, " · %d/%d", kills, totalkills);
+            }
+        }
+    } else if (gamestate == GS_INTERMISSION) {
+        state = "working";
+        snprintf(buf, size, "Intermission");
+    } else if (gamestate == GS_FINALE) {
+        state = "working";
+        snprintf(buf, size, "Finale");
+    } else {
+        state = "idle";
+        snprintf(buf, size, "%s", g_game_title[0] ? g_game_title : "Title");
+    }
+
+    if (out_progress) *out_progress = progress;
+    if (out_state) *out_state = state;
+}
+
+static void update_window_title(uint64_t now_ms, int force) {
+    if (rex_tty_fd() < 0) return;
+    if (!force && now_ms - g_last_title_ms < 250) return;
+
+    char summary[160];
+    format_game_state(summary, sizeof(summary), NULL, NULL);
+
+    char title[192];
+    snprintf(title, sizeof(title), "iDRex · %s", summary);
+    if (strcmp(title, g_last_osc_title) == 0) {
+        g_last_title_ms = now_ms;
+        return;
+    }
+
+    strncpy(g_last_osc_title, title, sizeof(g_last_osc_title) - 1);
+    g_last_osc_title[sizeof(g_last_osc_title) - 1] = '\0';
+    g_last_title_ms = now_ms;
+
+    char esc[256];
+    int n = snprintf(esc, sizeof(esc), "\x1b]2;%s\x07", title);
+    if (n > 0 && (size_t)n < sizeof(esc)) {
+        rex_tty_write_all(esc, (size_t)n);
+    }
+}
 
 static void emit_doom_status(double fps) {
     if (!g_enable_status) return;
 
+    char summary[128];
     char msg[160];
     int progress = -1;
     const char *state = "working";
-
-    if (gamestate == GS_LEVEL && consoleplayer >= 0 && consoleplayer < MAXPLAYERS) {
-        int hp = players[consoleplayer].health;
-        if (hp < 0) hp = 0;
-        if (hp > 100) {
-            progress = 100;
-        } else {
-            progress = hp;
-        }
-        if (hp == 0) state = "blocked";
-        snprintf(
-            msg,
-            sizeof(msg),
-            "E%dM%d | %d HP | %.0f fps",
-            gameepisode,
-            gamemap,
-            players[consoleplayer].health,
-            fps
-        );
-    } else if (gamestate == GS_INTERMISSION) {
-        snprintf(msg, sizeof(msg), "Intermission | %.0f fps", fps);
-    } else if (gamestate == GS_FINALE) {
-        snprintf(msg, sizeof(msg), "Finale | %.0f fps", fps);
-    } else {
-        snprintf(msg, sizeof(msg), "Title / Menu | %.0f fps", fps);
-    }
+    format_game_state(summary, sizeof(summary), &progress, &state);
+    snprintf(msg, sizeof(msg), "%s · %.0f fps", summary, fps);
 
     rex_status_update(rex_tty_fd(), state, progress, msg);
 }
@@ -203,7 +274,8 @@ void DG_DrawFrame(void) {
         }
     }
 
-    /* Rate-limited internally to ~2 Hz unless state changes. */
+    /* Rate-limited internally (~4 Hz titlebar, ~2 Hz OSC 7501 status). */
+    update_window_title(now, 0);
     emit_doom_status(g_last_fps);
 }
 
@@ -223,15 +295,21 @@ int DG_GetKey(int *pressed, unsigned char *key) {
 }
 
 void DG_SetWindowTitle(const char *title) {
-    char buf[256];
-    int n;
-    if (title && title[0]) {
-        n = snprintf(buf, sizeof(buf), "\x1b]2;iDRex — %s\x07", title);
+    if (title) {
+        while (*title && isspace((unsigned char)*title)) {
+            title++;
+        }
+        strncpy(g_game_title, title, sizeof(g_game_title) - 1);
+        g_game_title[sizeof(g_game_title) - 1] = '\0';
+        size_t len = strlen(g_game_title);
+        while (len > 0 && isspace((unsigned char)g_game_title[len - 1])) {
+            g_game_title[--len] = '\0';
+        }
     } else {
-        n = snprintf(buf, sizeof(buf), "\x1b]2;iDRex\x07");
+        g_game_title[0] = '\0';
     }
-    if (n > 0 && (size_t)n < sizeof(buf)) {
-        rex_tty_write_all(buf, (size_t)n);
+    if (rex_tty_fd() >= 0) {
+        update_window_title(rex_tty_now_ms(), 1);
     }
 }
 
