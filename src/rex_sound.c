@@ -199,7 +199,17 @@ static void *mixer_thread_main(void *arg) {
 
         int non_silent = 0;
         for (size_t i = 0; i < REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHANNELS; i++) {
+            /*
+             * Gentle soft-clipping above ~75% full scale so 6-8 simultaneous
+             * firefights compress smoothly instead of harshly crackling.
+             */
             int32_t s = acc[i];
+            int64_t mag = (s < 0) ? -(int64_t)s : (int64_t)s;
+            if (mag > 24576) {
+                int64_t excess = mag - 24576;
+                int64_t shaped = 24576 + (excess * 8191) / (excess + 8191);
+                s = (s < 0) ? -(int32_t)shaped : (int32_t)shaped;
+            }
             if (s > 32767) s = 32767;
             if (s < -32768) s = -32768;
             if (s != 0) non_silent = 1;
