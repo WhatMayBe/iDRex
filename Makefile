@@ -35,9 +35,18 @@ DOOM_OBJS_NAMES := \
 
 DOOM_OBJS := $(addprefix $(OBJDIR)/doom/,$(DOOM_OBJS_NAMES))
 
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+AUDIO_CLIENT_TARGET := idrex_audio
+AUDIO_CLIENT_OBJ    := $(OBJDIR)/src/idrex_audio.o
+AUDIO_CLIENT_LIBS   := -framework AudioToolbox -lpthread
+else
+AUDIO_CLIENT_TARGET :=
+endif
+
 .PHONY: all deps install uninstall clean
 
-all: rex_gfx_bench idrex
+all: rex_gfx_bench idrex $(AUDIO_CLIENT_TARGET)
 
 deps:
 	@if [ ! -f "$(DOOM_DIR)/doomgeneric.c" ] || [ ! -f "wads/freedoom1.wad" ]; then \
@@ -74,6 +83,12 @@ idrex: $(COMMON_OBJS) $(DOOM_REX_OBJ) $(DOOM_OBJS)
 	@echo "[link] $@"
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
 
+ifeq ($(UNAME_S),Darwin)
+idrex_audio: $(AUDIO_CLIENT_OBJ)
+	@echo "[link] $@"
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(AUDIO_CLIENT_LIBS)
+endif
+
 $(OBJDIR)/src/%.o: src/%.c | $(OBJDIR)/src
 	@echo "[cc] $<"
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -86,4 +101,4 @@ $(OBJDIR)/src $(OBJDIR)/doom:
 	mkdir -p $@
 
 clean:
-	rm -rf $(OBJDIR) rex_gfx_bench idrex
+	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
