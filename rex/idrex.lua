@@ -114,7 +114,7 @@ rex.action{
   title       = "iDRex: Play…",
   description = "Launch iDRex in a new window (pick a WAD if multiple are installed)",
   category    = "iDRex",
-  keywords    = { "doom", "freedoom", "game", "idrex", "wad" },
+  keywords    = "doom freedoom game idrex wad",
   args        = {
     wad  = "string?",
     fps  = "integer?",
@@ -219,7 +219,7 @@ rex.action{
   title       = "iDRex: Graphics & Input Benchmark",
   description = "Run rex_gfx_bench in a new window to inspect Kitty Graphics and keyboard events",
   category    = "iDRex",
-  keywords    = { "doom", "kitty", "benchmark", "idrex" },
+  keywords    = "doom kitty benchmark idrex",
   run = function(ctx, args)
     rex.session.new_window{
       window_label = "iDRex Bench",
