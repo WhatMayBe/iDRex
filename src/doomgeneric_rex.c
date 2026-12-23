@@ -5,9 +5,12 @@
 #include "rex_status.h"
 #include "rex_tty.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Rex-specific runtime options stripped before forwarding argv to Doom. */
@@ -194,21 +197,109 @@ void DG_SetWindowTitle(const char *title) {
  * Entry point
  * -------------------------------------------------------------------------- */
 
+static int file_exists(const char *path) {
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+}
+
+static int has_wad_ext(const char *name) {
+    size_t len = strlen(name);
+    return (len > 4 && strcasecmp(name + len - 4, ".wad") == 0);
+}
+
+static int find_wad_in_dir(const char *dir, char *out_path, size_t out_size) {
+    static const char *const k_preferred[] = {
+        "doom.wad", "doomu.wad", "doom2.wad", "freedoom1.wad", "freedoom2.wad",
+        "doom1.wad", "tnt.wad", "plutonia.wad", "chex.wad", "hacx.wad",
+    };
+    const size_t n_pref = sizeof(k_preferred) / sizeof(k_preferred[0]);
+
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+
+    int best_rank = (int)n_pref + 1;
+    char best_name[256] = "";
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (!has_wad_ext(ent->d_name)) continue;
+
+        char candidate[1024];
+        int cn = snprintf(candidate, sizeof(candidate), "%s/%s", dir, ent->d_name);
+        if (cn <= 0 || (size_t)cn >= sizeof(candidate) || !file_exists(candidate)) {
+            continue;
+        }
+
+        int rank = (int)n_pref;
+        for (size_t i = 0; i < n_pref; i++) {
+            if (strcasecmp(ent->d_name, k_preferred[i]) == 0) {
+                rank = (int)i;
+                break;
+            }
+        }
+        if (rank < best_rank) {
+            best_rank = rank;
+            strncpy(best_name, ent->d_name, sizeof(best_name) - 1);
+            best_name[sizeof(best_name) - 1] = '\0';
+        }
+    }
+    closedir(dp);
+
+    if (!best_name[0]) return 0;
+    int n = snprintf(out_path, out_size, "%s/%s", dir, best_name);
+    return (n > 0 && (size_t)n < out_size) ? 1 : 0;
+}
+
+static int find_default_iwad(char *out_path, size_t out_size) {
+    const char *env_idrex = getenv("IDREX_WAD_DIR");
+    const char *env_doom = getenv("DOOMWADDIR");
+    const char *env_xdg = getenv("XDG_DATA_HOME");
+    const char *env_home = getenv("HOME");
+
+    char xdg_dir[1024] = "";
+    char mac_dir[1024] = "";
+    if (env_xdg && env_xdg[0]) {
+        snprintf(xdg_dir, sizeof(xdg_dir), "%s/idrex/wads", env_xdg);
+    } else if (env_home && env_home[0]) {
+        snprintf(xdg_dir, sizeof(xdg_dir), "%s/.local/share/idrex/wads", env_home);
+    }
+    if (env_home && env_home[0]) {
+        snprintf(mac_dir, sizeof(mac_dir), "%s/Library/Application Support/idrex/wads", env_home);
+    }
+
+    const char *candidates[] = {
+        "./wads",
+        env_idrex,
+        env_doom,
+        xdg_dir[0] ? xdg_dir : NULL,
+        mac_dir[0] ? mac_dir : NULL,
+        "/opt/homebrew/share/idrex/wads",
+        "/usr/local/share/idrex/wads",
+    };
+
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (candidates[i] && candidates[i][0] && find_wad_in_dir(candidates[i], out_path, out_size)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void print_usage(const char *prog) {
     fprintf(
         stderr,
         "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--no-status] [doom args...]\n"
-        "Example: %s -iwad wads/freedoom1.wad 2> doom.log\n",
-        prog,
+        "Run with no flags after `make install` to auto-discover your installed IWAD,\n"
+        "or pass `-iwad /path/to/game.wad` explicitly.\n",
         prog
     );
 }
 
 int main(int argc, char **argv) {
-    char **doom_argv = (char **)malloc((size_t)(argc + 1) * sizeof(char *));
+    char **doom_argv = (char **)malloc((size_t)(argc + 3) * sizeof(char *));
     if (!doom_argv) return 1;
 
     int doom_argc = 0;
+    int has_iwad = 0;
     doom_argv[doom_argc++] = argv[0];
 
     for (int i = 1; i < argc; i++) {
@@ -226,8 +317,17 @@ int main(int argc, char **argv) {
             free(doom_argv);
             return 0;
         } else {
+            if (strcmp(argv[i], "-iwad") == 0) {
+                has_iwad = 1;
+            }
             doom_argv[doom_argc++] = argv[i];
         }
+    }
+
+    char discovered_wad[1024];
+    if (!has_iwad && find_default_iwad(discovered_wad, sizeof(discovered_wad))) {
+        doom_argv[doom_argc++] = "-iwad";
+        doom_argv[doom_argc++] = discovered_wad;
     }
     doom_argv[doom_argc] = NULL;
 
