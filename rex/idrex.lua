@@ -11,11 +11,101 @@ local friendly_titles = {
   ["doom2.wad"]     = "Doom II",
   ["freedoom1.wad"] = "Freedoom: Phase 1",
   ["freedoom2.wad"] = "Freedoom: Phase 2",
+  ["freedm.wad"]    = "FreeDM",
   ["tnt.wad"]       = "Final Doom: TNT",
   ["plutonia.wad"]  = "Final Doom: Plutonia",
   ["chex.wad"]      = "Chex Quest",
   ["hacx.wad"]      = "Hacx",
 }
+
+local title_order = {
+  ["doom.wad"]      = 1,
+  ["doomu.wad"]     = 2,
+  ["doom1.wad"]     = 3,
+  ["doom2.wad"]     = 4,
+  ["tnt.wad"]       = 5,
+  ["plutonia.wad"]  = 6,
+  ["freedoom1.wad"] = 7,
+  ["freedoom2.wad"] = 8,
+  ["freedm.wad"]    = 9,
+  ["chex.wad"]      = 10,
+  ["hacx.wad"]      = 11,
+}
+
+local function sort_wads(wads)
+  table.sort(wads, function(a, b)
+    local ra = title_order[a.filename:lower()] or 100
+    local rb = title_order[b.filename:lower()] or 100
+    if ra ~= rb then return ra < rb end
+    if a.title ~= b.title then return a.title < b.title end
+    return a.id < b.id
+  end)
+end
+
+local function resolve_block_id(ctx)
+  if ctx and ctx.block_id then
+    return ctx.block_id
+  end
+  local ok, view = pcall(rex.session.view, {})
+  if not ok or type(view) ~= "table" then
+    return nil
+  end
+  for _, w in ipairs(view.windows or {}) do
+    if w.window_id == view.active_window_id and w.focused_block_id then
+      return w.focused_block_id
+    end
+  end
+  if view.windows and view.windows[1] and view.windows[1].focused_block_id then
+    return view.windows[1].focused_block_id
+  end
+  return nil
+end
+
+-- Rex 1.0.1 exposes com.superlogical.terminal.list_dir, which resolves '~' on
+-- the active terminal's host (local OR remote) without needing rex.exec.session.
+local function discover_wads_via_list_dir(ctx)
+  local bid = resolve_block_id(ctx)
+  if not bid then
+    return {}
+  end
+
+  local dirs = {
+    "~/.local/share/idrex/wads",
+    "~/Library/Application Support/idrex/wads",
+    "/opt/homebrew/share/idrex/wads",
+    "/usr/local/share/idrex/wads",
+  }
+
+  local seen = {}
+  local wads = {}
+  for _, dir in ipairs(dirs) do
+    local ok, res = pcall(rex.block.call, "com.superlogical.terminal", "list_dir", {
+      block_id = bid,
+      path     = dir,
+      files    = true,
+    })
+    if ok and res and res.status == "ok" and res.path then
+      for _, e in ipairs(res.entries or {}) do
+        if e.file and e.name and e.name:lower():match("%.wad$") then
+          local full = res.path .. "/" .. e.name
+          if not seen[full] then
+            seen[full] = true
+            local lower = e.name:lower()
+            table.insert(wads, {
+              id       = full,
+              filename = e.name,
+              title    = friendly_titles[lower] or e.name,
+              subtitle = res.path,
+            })
+          end
+        end
+      end
+    end
+  end
+
+  sort_wads(wads)
+  return wads
+end
 
 local probe_script = [[
 bin_name="$1"
@@ -232,12 +322,19 @@ local function probe_session_host(bin_name)
 
   if not info.bin and path_bin then info.bin = path_bin end
 
-  table.sort(info.wads, function(a, b)
-    if a.title ~= b.title then return a.title < b.title end
-    return a.id < b.id
-  end)
+  sort_wads(info.wads)
 
   return info
+end
+
+local function discover_wads(ctx)
+  if has_exec_session() then
+    local wads = probe_session_host("idrex").wads
+    if #wads > 0 then
+      return wads
+    end
+  end
+  return discover_wads_via_list_dir(ctx)
 end
 
 local function make_launch_command(bin_name, run_dir, wad_arg, extra_args)
@@ -268,7 +365,7 @@ end
 rex.action{
   name        = "idrex",
   title       = "iDRex: Play…",
-  description = "Launch iDRex in a new window (auto-discovers WAD on the target host)",
+  description = "Pick a game (WAD) and launch iDRex in a new window",
   category    = "iDRex",
   keywords    = "doom freedoom game idrex wad",
   args        = {
@@ -278,9 +375,8 @@ rex.action{
   },
   run = function(ctx, args)
     local wad = args.wad
-    if (wad == nil or wad == "") and has_exec_session() then
-      local host = probe_session_host("idrex")
-      local wads = host.wads
+    if wad == nil or wad == "" then
+      local wads = discover_wads(ctx)
       if #wads > 1 then
         local items = {}
         for _, w in ipairs(wads) do
@@ -293,8 +389,8 @@ rex.action{
           })
         end
         local picked = rex.ui.pick{
-          title       = "iDRex — Choose WAD",
-          placeholder = "Filter WADs",
+          title       = "iDRex — Choose Game",
+          placeholder = "Filter games (WADs)",
           items       = items,
         }
         if picked == nil then return end
@@ -302,6 +398,12 @@ rex.action{
       elseif #wads == 1 then
         wad = wads[1].id
       end
+    end
+
+    local chosen_title = nil
+    if wad ~= nil and wad ~= "" then
+      local fname = wad:match("([^/]+)$") or wad
+      chosen_title = friendly_titles[fname:lower()]
     end
 
     local extra = {}
@@ -327,7 +429,7 @@ rex.action{
     end
 
     rex.session.new_window{
-      window_label = "iDRex",
+      window_label = chosen_title and ("iDRex — " .. chosen_title) or "iDRex",
       focus        = true,
       layout       = layout,
     }
@@ -381,7 +483,5 @@ rex.action{
 }
 
 return {
-  discover_wads = function()
-    return probe_session_host("idrex").wads
-  end,
+  discover_wads = discover_wads,
 }

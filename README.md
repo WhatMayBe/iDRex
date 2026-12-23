@@ -6,7 +6,18 @@ Zero-dependency [doomgeneric](https://github.com/ozkl/doomgeneric) backend over 
 
 ## Setup Guide
 
-### Prerequisites
+### Where does everything go?
+
+Rex separates the **server** (where programs run) from the **client** (the app you look at). Install each piece on the right machine:
+
+| Machine | What to install | Required? |
+| --- | --- | --- |
+| **Rex Server** (local Mac, or remote Mac/Linux host where Doom runs) | `idrex`, `rex_gfx_bench`, and WADs via `make install` | **Yes** |
+| **Rex Client** (your Mac running Rex.app) | `~/.config/rex/idrex.lua` + `require("idrex")` in `init.lua` | Optional (adds **`iDRex: Play…`** to the Command Palette) |
+
+*Playing locally on your Mac? Your Mac is both server and client, so Steps 1 and 2 happen on the same machine.*
+
+### Prerequisites (on the Rex server)
 
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`) — provides `clang`, `make`, `zlib`, `curl`, and `unzip`.
 - **Linux (Debian/Ubuntu):**
@@ -16,7 +27,9 @@ Zero-dependency [doomgeneric](https://github.com/ozkl/doomgeneric) backend over 
   *(To build with GCC instead of Clang, pass `make CC=gcc`.)*
 - **[Rex](https://www.superlogical.com/rex/docs)** (`1.0.1+`, or any terminal supporting Kitty Graphics Protocol + Kitty Keyboard Protocol for standalone use).
 
-### 1. Clone & install
+### 1. Install on the Rex server
+
+Run this **on the machine hosting your Rex server** (the local Mac, or the remote server you connect Rex to):
 
 ```sh
 git clone https://github.com/WhatMayBe/iDRex.git
@@ -32,35 +45,37 @@ make install
 | IWADs (`*.wad`) | `~/.local/share/idrex/wads/` |
 | Rex Command Palette module | `~/.config/rex/idrex.lua` |
 
-Make sure `~/.local/bin` is on your `PATH`. To remove everything cleanly: `make uninstall`.
+Make sure `~/.local/bin` is on your `PATH` on that server. To remove everything cleanly: `make uninstall`.
 
-### 2. Enable in Rex's Command Palette
+### 2. (Optional) Enable Command Palette launcher on your Rex client
 
-Add one line to `~/.config/rex/init.lua` and reload:
+- **If the Rex server is your local Mac** (`idrex.lua` was already installed in Step 1):
+  ```sh
+  echo 'require("idrex")' >> ~/.config/rex/init.lua
+  rex config reload
+  ```
+- **If the Rex server is a separate remote machine** (run this on your client Mac):
+  ```sh
+  mkdir -p ~/.config/rex
+  curl -fsSL https://raw.githubusercontent.com/WhatMayBe/iDRex/main/rex/idrex.lua -o ~/.config/rex/idrex.lua
+  echo 'require("idrex")' >> ~/.config/rex/init.lua
+  rex config reload
+  ```
 
-```sh
-echo 'require("idrex")' >> ~/.config/rex/init.lua
-rex config reload
-```
+This single client config works across every local or remote Rex server where Step 1 is installed—`rex/idrex.lua` resolves binaries and WADs inside the *target* session's block via a `/bin/sh -c` wrapper.
 
-Now launch it three ways:
-- **Command Palette:** search **`iDRex: Play…`** (or **`iDRex: Graphics & Input Benchmark`**)
-- **CLI in Rex:** `rex do idrex` (supports `wad=…`, `fps=20`, `logs=true`)
-- **Any shell:** just `idrex`
+### 3. Launch
 
-### 3. Add more WADs (optional)
+- **Command Palette (client):** search **`iDRex: Play…`** (or **`iDRex: Graphics & Input Benchmark`**)
+- **Rex CLI:** `rex do idrex` (supports `wad=…`, `fps=20`, `logs=true`), or for a remote server directly:
+  ```sh
+  rex -S myhost new doom --cwd ~/.local/share/idrex -- idrex --fps 20
+  ```
+- **Any shell on the server:** just `idrex`
 
-Drop extra IWADs (`doom.wad`, `doom2.wad`, `freedoom2.wad`, `tnt.wad`, `plutonia.wad`, `chex.wad`, `hacx.wad`) into `~/.local/share/idrex/wads/`. When `-iwad` is omitted, `idrex` auto-discovers WADs in `./wads`, `$IDREX_WAD_DIR`, `$DOOMWADDIR`, `~/.local/share/idrex/wads`, `~/Library/Application Support/idrex/wads`, `/opt/homebrew/share/idrex/wads`, and `/usr/local/share/idrex/wads`.
+### 4. Add more WADs (optional)
 
-### 4. Run on a remote Rex server
-
-On the remote host, clone and run `make install` (or copy the prebuilt binaries + WAD with `rex cp` if both hosts match OS/arch):
-
-```sh
-rex -S myhost new doom --cwd ~/.local/share/idrex -- idrex --fps 20
-```
-
-Because `rex/idrex.lua` resolves binaries and WADs inside the *target* session's block via a `/bin/sh -c` wrapper, **`iDRex: Play…`** works seamlessly across local and remote Rex 1.0.1 hosts once `idrex` is installed on that host.
+Drop extra IWADs (`doom.wad`, `doom2.wad`, `freedoom2.wad`, `tnt.wad`, `plutonia.wad`, `chex.wad`, `hacx.wad`) into `~/.local/share/idrex/wads/` **on the Rex server**. When `-iwad` is omitted, `idrex` auto-discovers WADs in `./wads`, `$IDREX_WAD_DIR`, `$DOOMWADDIR`, `~/.local/share/idrex/wads`, `~/Library/Application Support/idrex/wads`, `/opt/homebrew/share/idrex/wads`, and `/usr/local/share/idrex/wads`.
 
 ### 5. Experimental audio spike (`spike/audio`)
 
