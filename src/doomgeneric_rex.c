@@ -18,6 +18,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define IDREX_VERSION "0.2.0"
+#define IDREX_FEATURES "pwad,telemetry,audio"
+
 /* Rex-specific runtime options stripped before forwarding argv to Doom. */
 static int g_target_fps = 35;
 static int g_use_zlib = 1;
@@ -535,12 +538,15 @@ static void spawn_rex_open_player(int ws_port) {
 static void print_usage(const char *prog) {
     fprintf(
         stderr,
+        "idrex %s (%s)\n"
         "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--no-status]\n"
         "       [--audio] [--audio-pcm-port PORT] [--audio-ws-port PORT] [--audio-open]\n"
-        "       [doom args...]\n"
+        "       [--version] [--rex-help] [doom args...]\n"
         "Run with no flags after `make install` to auto-discover your installed IWAD.\n"
         "Pass `-iwad game.wad` or `-file my_mod.wad` explicitly; PWADs placed in\n"
         "`~/.local/share/idrex/wads/` or `pwads/` are supported automatically.\n",
+        IDREX_VERSION,
+        IDREX_FEATURES,
         prog
     );
 }
@@ -582,6 +588,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--audio-ws-port") == 0 && i + 1 < argc) {
             g_enable_audio = 1;
             g_audio_ws_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--version") == 0) {
+            printf("idrex %s (%s)\n", IDREX_VERSION, IDREX_FEATURES);
+            for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
+            free(owned_strs);
+            free(doom_argv);
+            return 0;
         } else if (strcmp(argv[i], "--rex-help") == 0) {
             print_usage(argv[0]);
             for (int j = 0; j < owned_count; j++) free(owned_strs[j]);

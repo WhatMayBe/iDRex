@@ -35,6 +35,8 @@ DOOM_OBJS_NAMES := \
 
 DOOM_OBJS := $(addprefix $(OBJDIR)/doom/,$(DOOM_OBJS_NAMES))
 
+FREE_WADS := doom1.wad freedoom1.wad freedoom2.wad freedm.wad hacx.wad
+
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 AUDIO_CLIENT_TARGET := idrex_audio
@@ -44,23 +46,27 @@ else
 AUDIO_CLIENT_TARGET :=
 endif
 
-.PHONY: all deps install uninstall clean
+SRC_OBJS := $(COMMON_OBJS) $(BENCH_OBJ) $(DOOM_REX_OBJ) $(AUDIO_CLIENT_OBJ)
+SRC_DEPS := $(SRC_OBJS:.o=.d)
+
+.PHONY: all deps install update uninstall clean
 
 all: rex_gfx_bench idrex $(AUDIO_CLIENT_TARGET)
 
 deps:
-	@if [ ! -f "$(DOOM_DIR)/doomgeneric.c" ] || [ ! -f "wads/freedoom1.wad" ]; then \
-		./scripts/fetch_deps.sh; \
-	fi
+	@missing=0; \
+	[ -f "$(DOOM_DIR)/doomgeneric.c" ] || missing=1; \
+	for w in $(FREE_WADS); do [ -f "wads/$$w" ] || missing=1; done; \
+	if [ "$$missing" = "1" ]; then ./scripts/fetch_deps.sh; fi
 
 install: deps all
-	install -d "$(BINDIR)" "$(DATADIR)/wads" "$(REX_CONFIG_DIR)"
+	install -d "$(BINDIR)" "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(REX_CONFIG_DIR)"
 	install -m 755 idrex rex_gfx_bench $(AUDIO_CLIENT_TARGET) "$(BINDIR)/"
 	install -m 644 wads/*.wad "$(DATADIR)/wads/"
 	install -m 644 rex/idrex.lua "$(REX_CONFIG_DIR)/idrex.lua"
 	@echo ""
 	@echo "[install] Installed idrex, rex_gfx_bench$(if $(AUDIO_CLIENT_TARGET), & $(AUDIO_CLIENT_TARGET),) to $(BINDIR)"
-	@echo "[install] Installed WADs to $(DATADIR)/wads"
+	@echo "[install] Installed WADs to $(DATADIR)/wads (drop custom PWADs in $(DATADIR)/pwads or wads)"
 	@echo "[install] Installed Rex action to $(REX_CONFIG_DIR)/idrex.lua"
 	@echo ""
 	@echo "Enable in Rex Command Palette:"
@@ -69,11 +75,18 @@ install: deps all
 	@echo ""
 	@echo "Then search 'iDRex: Play…' in Rex or run 'rex do idrex' (or just 'idrex')."
 
+update:
+	git pull --ff-only
+	$(MAKE) install
+	@if command -v rex >/dev/null 2>&1; then \
+		rex config reload 2>/dev/null || true; \
+	fi
+
 uninstall:
 	rm -f "$(BINDIR)/idrex" "$(BINDIR)/rex_gfx_bench" "$(BINDIR)/idrex_audio" "$(REX_CONFIG_DIR)/idrex.lua"
-	rm -rf "$(DATADIR)/wads"
-	@rmdir "$(DATADIR)" 2>/dev/null || true
-	@echo "[uninstall] Removed idrex, rex_gfx_bench, idrex_audio, WADs, and Rex action."
+	@for w in $(FREE_WADS); do rm -f "$(DATADIR)/wads/$$w"; done
+	@rmdir "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(DATADIR)" 2>/dev/null || true
+	@echo "[uninstall] Removed binaries, Rex action, and bundled free WADs (user WADs/saves preserved)."
 
 rex_gfx_bench: $(COMMON_OBJS) $(BENCH_OBJ)
 	@echo "[link] $@"
@@ -91,7 +104,7 @@ endif
 
 $(OBJDIR)/src/%.o: src/%.c | $(OBJDIR)/src
 	@echo "[cc] $<"
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(OBJDIR)/doom/%.o: $(DOOM_DIR)/%.c | $(OBJDIR)/doom
 	@echo "[cc] $<"
@@ -102,3 +115,5 @@ $(OBJDIR)/src $(OBJDIR)/doom:
 
 clean:
 	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
+
+-include $(SRC_DEPS)

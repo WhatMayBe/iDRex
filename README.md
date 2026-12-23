@@ -29,7 +29,7 @@ cd iDRex
 make install
 ```
 
-Fetches `ozkl/doomgeneric` and free IWADs (`doom1.wad`, `freedoom1.wad`, `freedoom2.wad`, `freedm.wad`, `hacx.wad`), builds `idrex` and `rex_gfx_bench`, and installs into `~/.local/bin`, `~/.local/share/idrex/wads`, and `~/.config/rex/idrex.lua` (no `sudo`). Ensure `~/.local/bin` is on `PATH`. Remove with `make uninstall`.
+Fetches `ozkl/doomgeneric` and free IWADs (`doom1.wad`, `freedoom1.wad`, `freedoom2.wad`, `freedm.wad`, `hacx.wad`), builds `idrex` and `rex_gfx_bench`, and installs into `~/.local/bin`, `~/.local/share/idrex/wads`, and `~/.config/rex/idrex.lua` (no `sudo`). Ensure `~/.local/bin` is on `PATH`. Update with `make update`; remove with `make uninstall` (preserves custom WADs).
 
 ### 2. (Optional) Enable Command Palette on your Rex client
 

@@ -199,6 +199,28 @@ for p in "$HOME/.local/bin/$bin" "/opt/homebrew/bin/$bin" "/usr/local/bin/$bin";
   fi
 done
 
+if [ "$bin" = "idrex" ]; then
+  wants_audio=0
+  for a in "$@"; do
+    case "$a" in
+      --audio|--audio-open|--audio-pcm-port|--audio-ws-port) wants_audio=1 ;;
+    esac
+  done
+  if [ "$wants_audio" = "1" ]; then
+    help_out="$("$exe" --rex-help 2>&1 || true)"
+    case "$help_out" in
+      *--audio*) ;;
+      *)
+        printf '\n[iDRex] This host'\''s idrex binary (%s) is older than the Rex launcher\n' "$exe" > /dev/tty
+        printf '[iDRex] and does not support --audio yet. Run `make update` (or `git pull && make install`)\n' > /dev/tty
+        printf '[iDRex] on this host to upgrade.\n\n' > /dev/tty
+        printf 'Press Enter to launch without audio, or Ctrl+C to cancel... ' > /dev/tty
+        read -r _ < /dev/tty || exit 1
+        ;;
+    esac
+  fi
+fi
+
 if [ -z "$run_dir" ]; then
   if [ -n "$resolved_wad" ]; then
     exec "$exe" "$@" -iwad "$resolved_wad"
