@@ -521,7 +521,7 @@ trap 'cleanup' EXIT
 
 if [ -n "$remote_server" ]; then
   rex_bin="rex"
-  for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex"; do
+  for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex" /Applications/Rex.app/Contents/MacOS/rex; do
     if [ -x "$p" ]; then rex_bin="$p"; break; fi
   done
   if [ -n "$remote_session" ]; then
@@ -544,6 +544,13 @@ local function is_local_macos_client(ctx)
   if ctx == nil or ctx.client_id == nil then
     return true
   end
+  -- Rex only sets ctx.server when a desktop client's local bundled server is
+  -- running an action against a remote host. In that case, rex.call("client.list")
+  -- routes to the REMOTE server, where the local client_id does not exist.
+  -- iOS has no bundled server and always runs on the remote server with ctx.server == nil.
+  if ctx.server ~= nil and ctx.server ~= "" then
+    return true
+  end
   local ok, res = pcall(rex.call, "client.list", {})
   if not ok or type(res) ~= "table" or type(res.clients) ~= "table" then
     return false
@@ -559,17 +566,20 @@ local function is_local_macos_client(ctx)
 end
 
 local function find_local_audio_bin()
-  if type(rex.exec) ~= "function" and type(rex.exec) ~= "table" then
-    return nil
-  end
-  local probe = [[for p in "$HOME/.local/bin/idrex_audio" /opt/homebrew/bin/idrex_audio /usr/local/bin/idrex_audio; do [ -x "$p" ] && { printf '%s' "$p"; exit 0; }; done; command -v idrex_audio 2>/dev/null || true]]
-  local ok, res = pcall(rex.exec, { "/bin/sh", "-c", probe })
-  if not ok or not res or not res.ok or not res.stdout then
-    return nil
-  end
-  local path = res.stdout:match("^%s*(.-)%s*$")
-  if path ~= "" then
-    return path
+  local home = os.getenv("HOME") or ""
+  local candidates = {
+    home ~= "" and (home .. "/.local/bin/idrex_audio") or nil,
+    "/opt/homebrew/bin/idrex_audio",
+    "/usr/local/bin/idrex_audio",
+  }
+  for _, p in ipairs(candidates) do
+    if p then
+      local f = io.open(p, "r")
+      if f then
+        f:close()
+        return p
+      end
+    end
   end
   return nil
 end
