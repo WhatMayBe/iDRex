@@ -496,16 +496,50 @@ local native_audio_script = [[
 audio_bin="$1"
 local_port="$2"
 remote_server="$3"
-remote_session="$4"
+session_id="$4"
 remote_port="$5"
+game_block_id="$6"
+
+rex_bin="rex"
+for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex" /Applications/Rex.app/Contents/MacOS/rex; do
+  if [ -x "$p" ]; then rex_bin="$p"; break; fi
+done
+
+watch_lua='
+local target = rex.args.target
+local function block_in_view()
+  local view = rex.session.view{}
+  if type(view) ~= "table" then return false end
+  for _, w in ipairs(view.windows or {}) do
+    for _, l in ipairs(w.layers or {}) do
+      for _, b in ipairs(l.blocks or {}) do
+        if b.block_id == target then return true end
+      end
+    end
+  end
+  return false
+end
+if not block_in_view() then rex.stop(0) end
+rex.on("session_view_changed", function()
+  if not block_in_view() then rex.stop(0) end
+end)
+rex.on("block_closed", function(_, ev)
+  if ev and ev.block_id == target then rex.stop(0) end
+end)
+'
 
 fwd_pid=""
 audio_pid=""
+watch_pid=""
 cleaned=0
 
 cleanup() {
   [ "$cleaned" = "1" ] && return
   cleaned=1
+  if [ -n "$watch_pid" ]; then
+    kill -TERM "$watch_pid" 2>/dev/null || true
+    wait "$watch_pid" 2>/dev/null || true
+  fi
   if [ -n "$audio_pid" ]; then
     kill -TERM "$audio_pid" 2>/dev/null || true
     wait "$audio_pid" 2>/dev/null || true
@@ -520,12 +554,8 @@ trap 'cleanup; exit 0' HUP INT TERM
 trap 'cleanup' EXIT
 
 if [ -n "$remote_server" ]; then
-  rex_bin="rex"
-  for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex" /Applications/Rex.app/Contents/MacOS/rex; do
-    if [ -x "$p" ]; then rex_bin="$p"; break; fi
-  done
-  if [ -n "$remote_session" ]; then
-    "$rex_bin" -S "$remote_server" forward new -s "$remote_session" -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
+  if [ -n "$session_id" ]; then
+    "$rex_bin" -S "$remote_server" forward new -s "$session_id" -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
   else
     "$rex_bin" -S "$remote_server" forward new -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
   fi
@@ -535,7 +565,21 @@ fi
 "$audio_bin" --host 127.0.0.1 --port "$local_port" --buffer-ms 70 --exit-on-eof --connect-timeout 15 >/dev/null 2>&1 &
 audio_pid=$!
 
-wait "$audio_pid"
+if [ -n "$game_block_id" ] && [ -n "$session_id" ]; then
+  if [ -n "$remote_server" ]; then
+    "$rex_bin" -S "$remote_server" do -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
+  else
+    "$rex_bin" do -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
+  fi
+  watch_pid=$!
+fi
+
+while kill -0 "$audio_pid" 2>/dev/null; do
+  if [ -n "$watch_pid" ] && ! kill -0 "$watch_pid" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
 cleanup
 exit 0
 ]]
@@ -591,17 +635,25 @@ local function alloc_audio_ports(is_remote)
   return local_port, remote_port
 end
 
-local function start_native_audio_supervisor(audio_bin, local_port, ctx, remote_port)
+local function start_native_audio_supervisor(audio_bin, local_port, ctx, remote_port, game_block_id)
   if type(rex.exec) ~= "table" or type(rex.exec.start) ~= "function" then
     return false
+  end
+  local session_id = ctx and ctx.session_id or nil
+  if not session_id or session_id == "" then
+    local ok, view = pcall(rex.session.view, {})
+    if ok and type(view) == "table" and view.session_id then
+      session_id = view.session_id
+    end
   end
   local h = rex.exec.start({
     "/bin/sh", "-c", native_audio_script, "_",
     audio_bin,
     tostring(local_port),
     (ctx and ctx.server) or "",
-    (ctx and ctx.session_id) or "",
+    session_id or "",
     tostring(remote_port),
+    game_block_id or "",
   }, { detach = true })
   return h ~= nil
 end
@@ -759,7 +811,8 @@ local function run_idrex_play(ctx, args)
       native_audio.audio_bin,
       native_audio.local_port,
       ctx,
-      native_audio.remote_port
+      native_audio.remote_port,
+      win.block_ids and win.block_ids[1] or nil
     )
   end
   focus_new_window(ctx, win)
