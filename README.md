@@ -31,7 +31,8 @@ Because `idrex` speaks standard terminal escape sequences over a POSIX PTY, it n
 | [`src/kitty_input.c`](src/kitty_input.c) | Parses Kitty Keyboard Protocol press/repeat/release CSI sequences (`event_type` `1`/`2`/`3`), ignores OS repeats (`2`), and refcounts physical keys mapped to aliased Doom bindings (e.g. `W` and `↑` → `KEY_UPARROW`). Enabling flag `8` (`CSI > 11 u`, "report all keys as escape codes") is essential—without it, plain `WASD` still arrives as legacy ASCII bytes with no key-release event, so pressing an arrow key stops OS key-repeat and drops `W`. Falls back to legacy ASCII/SS3 input with a 120 ms auto-release timer for clients without Kitty keyboard encoding. |
 | [`src/rex_status.c`](src/rex_status.c) | Emits rate-limited (~2 Hz) `OSC 7501` Program Status reports (`app=idrex`, `state`, `progress`, base64 `msg`) so Rex displays live level/HP/FPS in tab headers, the session picker, and Lua event listeners. |
 | [`src/rex_gfx_bench.c`](src/rex_gfx_bench.c) | Standalone 320×200 renderer & input harness for benchmarking Rex throughput (`--burst`) and inspecting raw Kitty Keyboard press/release events before running Doom. |
-| [`src/doomgeneric_rex.c`](src/doomgeneric_rex.c) | Implements the 6 upstream `doomgeneric` hooks (`DG_Init`, `DG_DrawFrame`, `DG_SleepMs`, `DG_GetTicksMs`, `DG_GetKey`, `DG_SetWindowTitle`) at native `320×200` (`fb_scaling=1`) with `-lm -lz` only—no SDL or X11. |
+| [`src/doomgeneric_rex.c`](src/doomgeneric_rex.c) | Implements the 6 upstream `doomgeneric` hooks (`DG_Init`, `DG_DrawFrame`, `DG_SleepMs`, `DG_GetTicksMs`, `DG_GetKey`, `DG_SetWindowTitle`) at native `320×200` (`fb_scaling=1`) with `-lm -lz` only—no SDL or X11. Auto-discovers installed IWADs when `-iwad` is omitted. |
+| [`rex/idrex.lua`](rex/idrex.lua) | Optional Rex Lua module adding **`iDRex: Play…`** (`rex do idrex`) and **`iDRex: Graphics & Input Benchmark`** (`rex do idrex_bench`) to Rex's Command Palette, with a `rex.ui.pick` WAD selector when multiple WADs are installed and direct `shell = "none"` launching. |
 
 ## Empirical Benchmarks (Rex 1.0.1 on macOS)
 
@@ -73,13 +74,37 @@ git -C main worktree add ../experiment -b feat/experiment
 
 Requires `clang`, `make`, `zlib`, `curl`, and `unzip` (all standard on macOS).
 
+### 1. One-command build & install
+
 ```sh
 cd /Users/jdangerhofer/projects/rex/main
-./scripts/fetch_deps.sh
-make
+make install
 ```
 
-### Run Doom with a split telemetry pane
+`make install` fetches `doomgeneric` + Freedoom Phase 1 if needed, compiles `idrex` and `rex_gfx_bench`, and installs:
+- binaries → `~/.local/bin/` (`idrex`, `rex_gfx_bench`)
+- WADs → `~/.local/share/idrex/wads/`
+- Rex launcher → `~/.config/rex/idrex.lua`
+
+To remove everything cleanly later: `make uninstall`.
+
+### 2. Boot straight from Rex's Command Palette
+
+Add one line to `~/.config/rex/init.lua` and reload Rex:
+
+```sh
+echo 'require("idrex")' >> ~/.config/rex/init.lua
+rex config reload
+```
+
+Now you can:
+- Open Rex's Command Palette and run **`iDRex: Play…`** (or **`iDRex: Graphics & Input Benchmark`**)
+- Or run from any shell: `rex do idrex` (supports `wad=…`, `fps=20`, `logs=true`)
+- Or launch zero-flag from anywhere on your `PATH`: `idrex`
+
+Drop extra IWADs (Doom, Doom II, Freedoom 2, TNT, Plutonia, Chex Quest, Hacx) into `~/.local/share/idrex/wads/` and `iDRex: Play…` automatically shows a `rex.ui.pick` selector.
+
+### Run directly from the checkout (with a split telemetry pane)
 
 **POSIX shells (`zsh`/`bash`):**
 ```sh
