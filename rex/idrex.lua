@@ -468,6 +468,138 @@ local function focus_new_window(ctx, win)
   pcall(rex.client.queue, "client.tab.goto", { index = tab_index or -1 })
 end
 
+local function run_idrex_play(ctx, args)
+  local wad = args.wad
+  local pwad = args.pwad
+  local wads_by_id = {}
+
+  if (wad == nil or wad == "") and (pwad == nil or pwad == "") then
+    local wads = discover_wads(ctx)
+    if #wads > 1 then
+      local items = {}
+      for _, w in ipairs(wads) do
+        wads_by_id[w.id] = w
+        table.insert(items, {
+          id       = w.id,
+          title    = w.title,
+          subtitle = w.subtitle,
+          icon     = w.is_pwad and "code" or "package",
+          detail   = w.is_pwad and "PWAD" or w.filename,
+        })
+      end
+      local picked = rex.ui.pick{
+        title       = args.audio_open and "iDRex (Audio) — Choose Game" or "iDRex — Choose Game",
+        placeholder = "Filter games (WADs / PWADs)",
+        items       = items,
+      }
+      if picked == nil then return end
+
+      local chosen = wads_by_id[picked]
+      if chosen and chosen.is_pwad then
+        pwad = chosen.id
+        wad = nil
+        local base_items = {
+          {
+            id       = "__auto__",
+            title    = "Auto-detect base IWAD",
+            subtitle = "Matches Doom 1 / Doom 2 maps (or runs standalone if IWAD)",
+            icon     = "star",
+          },
+        }
+        for _, w in ipairs(wads) do
+          if not w.is_pwad and not shareware_iwads[w.filename:lower()] then
+            table.insert(base_items, {
+              id       = w.id,
+              title    = w.title,
+              subtitle = w.subtitle,
+              icon     = "package",
+              detail   = w.filename,
+            })
+          end
+        end
+        local base = rex.ui.pick{
+          title       = "Base IWAD for " .. chosen.filename,
+          placeholder = "Choose base IWAD (or auto-detect)",
+          items       = base_items,
+        }
+        if base == nil then return end
+        if base == "__auto__" then
+          -- Let idrex inspect the 4-byte header: run standalone if IWAD,
+          -- or auto-promote to -file with a matching non-shareware base IWAD.
+          wad = pwad
+          pwad = nil
+        else
+          wad = base
+        end
+      else
+        wad = picked
+      end
+    elseif #wads == 1 then
+      wad = wads[1].id
+    end
+  end
+
+  local chosen_title = nil
+  local pwad_list = {}
+  if pwad ~= nil and pwad ~= "" then
+    for entry in pwad:gmatch("[^,]+") do
+      local trimmed = entry:match("^%s*(.-)%s*$")
+      if trimmed ~= "" then
+        table.insert(pwad_list, trimmed)
+      end
+    end
+  end
+
+  if #pwad_list > 0 then
+    chosen_title = pwad_list[1]:match("([^/]+)$") or pwad_list[1]
+  elseif wad ~= nil and wad ~= "" then
+    local fname = wad:match("([^/]+)$") or wad
+    chosen_title = friendly_titles[fname:lower()] or fname
+  end
+
+  local extra = {}
+  if args.fps ~= nil then
+    table.insert(extra, "--fps")
+    table.insert(extra, tostring(args.fps))
+  end
+  if args.audio_open then
+    table.insert(extra, "--audio-open")
+  elseif args.audio then
+    table.insert(extra, "--audio")
+  end
+  if #pwad_list > 0 then
+    table.insert(extra, "-file")
+    for _, f in ipairs(pwad_list) do
+      table.insert(extra, f)
+    end
+  end
+
+  local run_dir = args.logs and make_run_dir() or ""
+  local game_block = rex.layout.block{
+    flavor  = "com.superlogical.terminal.shell",
+    options = {
+      shell   = "none",
+      command = make_launch_command("idrex", run_dir, wad, extra),
+    },
+  }
+
+  local layout
+  if args.logs then
+    layout = rex.layout.horizontal(0.75, game_block, make_log_block(run_dir))
+  else
+    layout = game_block
+  end
+
+  local win, err = rex.session.new_window{
+    window_label = chosen_title and ("iDRex — " .. chosen_title) or "iDRex",
+    focus        = true,
+    layout       = layout,
+  }
+  if err ~= nil then error(err, 0) end
+  focus_new_window(ctx, win)
+  return { window_id = win.window_id, block_ids = win.block_ids }
+end
+
 rex.action{
   name        = "idrex",
   title       = "iDRex: Play…",
@@ -475,136 +607,37 @@ rex.action{
   category    = "iDRex",
   keywords    = "doom freedoom game idrex wad",
   args        = {
+    wad        = "string?",
+    pwad       = "string?",
+    fps        = "integer?",
+    logs       = "boolean?",
+    audio      = "boolean?",
+    audio_open = "boolean?",
+  },
+  run = function(ctx, args)
+    return run_idrex_play(ctx, args)
+  end,
+}
+
+rex.action{
+  name        = "idrex_audio",
+  title       = "iDRex: Play with Audio…",
+  description = "Pick a game (WAD/PWAD) and launch iDRex with browser AudioWorklet SFX",
+  category    = "iDRex",
+  keywords    = "doom freedoom game idrex wad pwad audio sound",
+  args        = {
     wad  = "string?",
     pwad = "string?",
     fps  = "integer?",
     logs = "boolean?",
   },
   run = function(ctx, args)
-    local wad = args.wad
-    local pwad = args.pwad
-    local wads_by_id = {}
-
-    if (wad == nil or wad == "") and (pwad == nil or pwad == "") then
-      local wads = discover_wads(ctx)
-      if #wads > 1 then
-        local items = {}
-        for _, w in ipairs(wads) do
-          wads_by_id[w.id] = w
-          table.insert(items, {
-            id       = w.id,
-            title    = w.title,
-            subtitle = w.subtitle,
-            icon     = w.is_pwad and "code" or "package",
-            detail   = w.is_pwad and "PWAD" or w.filename,
-          })
-        end
-        local picked = rex.ui.pick{
-          title       = "iDRex — Choose Game",
-          placeholder = "Filter games (WADs / PWADs)",
-          items       = items,
-        }
-        if picked == nil then return end
-
-        local chosen = wads_by_id[picked]
-        if chosen and chosen.is_pwad then
-          pwad = chosen.id
-          wad = nil
-          local base_items = {
-            {
-              id       = "__auto__",
-              title    = "Auto-detect base IWAD",
-              subtitle = "Matches Doom 1 / Doom 2 maps (or runs standalone if IWAD)",
-              icon     = "star",
-            },
-          }
-          for _, w in ipairs(wads) do
-            if not w.is_pwad and not shareware_iwads[w.filename:lower()] then
-              table.insert(base_items, {
-                id       = w.id,
-                title    = w.title,
-                subtitle = w.subtitle,
-                icon     = "package",
-                detail   = w.filename,
-              })
-            end
-          end
-          local base = rex.ui.pick{
-            title       = "Base IWAD for " .. chosen.filename,
-            placeholder = "Choose base IWAD (or auto-detect)",
-            items       = base_items,
-          }
-          if base == nil then return end
-          if base == "__auto__" then
-            -- Let idrex inspect the 4-byte header: run standalone if IWAD,
-            -- or auto-promote to -file with a matching non-shareware base IWAD.
-            wad = pwad
-            pwad = nil
-          else
-            wad = base
-          end
-        else
-          wad = picked
-        end
-      elseif #wads == 1 then
-        wad = wads[1].id
-      end
+    local opts = {}
+    for k, v in pairs(args or {}) do
+      opts[k] = v
     end
-
-    local chosen_title = nil
-    local pwad_list = {}
-    if pwad ~= nil and pwad ~= "" then
-      for entry in pwad:gmatch("[^,]+") do
-        local trimmed = entry:match("^%s*(.-)%s*$")
-        if trimmed ~= "" then
-          table.insert(pwad_list, trimmed)
-        end
-      end
-    end
-
-    if #pwad_list > 0 then
-      chosen_title = pwad_list[1]:match("([^/]+)$") or pwad_list[1]
-    elseif wad ~= nil and wad ~= "" then
-      local fname = wad:match("([^/]+)$") or wad
-      chosen_title = friendly_titles[fname:lower()] or fname
-    end
-
-    local extra = {}
-    if args.fps ~= nil then
-      table.insert(extra, "--fps")
-      table.insert(extra, tostring(args.fps))
-    end
-    if #pwad_list > 0 then
-      table.insert(extra, "-file")
-      for _, f in ipairs(pwad_list) do
-        table.insert(extra, f)
-      end
-    end
-
-    local run_dir = args.logs and make_run_dir() or ""
-    local game_block = rex.layout.block{
-      flavor  = "com.superlogical.terminal.shell",
-      options = {
-        shell   = "none",
-        command = make_launch_command("idrex", run_dir, wad, extra),
-      },
-    }
-
-    local layout
-    if args.logs then
-      layout = rex.layout.horizontal(0.75, game_block, make_log_block(run_dir))
-    else
-      layout = game_block
-    end
-
-    local win, err = rex.session.new_window{
-      window_label = chosen_title and ("iDRex — " .. chosen_title) or "iDRex",
-      focus        = true,
-      layout       = layout,
-    }
-    if err ~= nil then error(err, 0) end
-    focus_new_window(ctx, win)
-    return { window_id = win.window_id, block_ids = win.block_ids }
+    opts.audio_open = true
+    return run_idrex_play(ctx, opts)
   end,
 }
 

@@ -55,11 +55,11 @@ deps:
 
 install: deps all
 	install -d "$(BINDIR)" "$(DATADIR)/wads" "$(REX_CONFIG_DIR)"
-	install -m 755 idrex rex_gfx_bench "$(BINDIR)/"
+	install -m 755 idrex rex_gfx_bench $(AUDIO_CLIENT_TARGET) "$(BINDIR)/"
 	install -m 644 wads/*.wad "$(DATADIR)/wads/"
 	install -m 644 rex/idrex.lua "$(REX_CONFIG_DIR)/idrex.lua"
 	@echo ""
-	@echo "[install] Installed idrex & rex_gfx_bench to $(BINDIR)"
+	@echo "[install] Installed idrex, rex_gfx_bench$(if $(AUDIO_CLIENT_TARGET), & $(AUDIO_CLIENT_TARGET),) to $(BINDIR)"
 	@echo "[install] Installed WADs to $(DATADIR)/wads"
 	@echo "[install] Installed Rex action to $(REX_CONFIG_DIR)/idrex.lua"
 	@echo ""
@@ -70,10 +70,10 @@ install: deps all
 	@echo "Then search 'iDRex: Play…' in Rex or run 'rex do idrex' (or just 'idrex')."
 
 uninstall:
-	rm -f "$(BINDIR)/idrex" "$(BINDIR)/rex_gfx_bench" "$(REX_CONFIG_DIR)/idrex.lua"
+	rm -f "$(BINDIR)/idrex" "$(BINDIR)/rex_gfx_bench" "$(BINDIR)/idrex_audio" "$(REX_CONFIG_DIR)/idrex.lua"
 	rm -rf "$(DATADIR)/wads"
 	@rmdir "$(DATADIR)" 2>/dev/null || true
-	@echo "[uninstall] Removed idrex, rex_gfx_bench, WADs, and Rex action."
+	@echo "[uninstall] Removed idrex, rex_gfx_bench, idrex_audio, WADs, and Rex action."
 
 rex_gfx_bench: $(COMMON_OBJS) $(BENCH_OBJ)
 	@echo "[link] $@"
