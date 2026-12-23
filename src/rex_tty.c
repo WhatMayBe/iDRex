@@ -20,6 +20,7 @@ static int g_initialized = 0;
 static volatile sig_atomic_t g_resized = 0;
 static volatile sig_atomic_t g_shutting_down = 0;
 static rex_tty_size_t g_cached_size = {80, 24, 0, 0};
+static char g_telemetry_path[128] = "";
 
 /*
  * Escape sequences sent to enter and exit "game mode" on /dev/tty:
@@ -125,23 +126,57 @@ int rex_tty_init(void) {
     }
 
     /*
-     * Stream isolation for stdout:
-     * - If stderr is redirected (e.g. `2> doom.log`), route stdout into stderr
-     *   so Doom's startup diagnostics land cleanly in the log file.
-     * - If stderr is still attached to the live terminal pane, silence stdout
-     *   to /dev/null so stray prints can never corrupt Kitty APC chunks.
+     * Stream isolation for stdout and per-PID telemetry capture:
+     * - If stderr is already redirected (e.g. `2> doom.log` or launcher log),
+     *   route stdout into stderr and, when IDREX_LOG_FILE is set, publish a
+     *   /tmp/idrex_telemetry_<pid>.log symlink so an on-demand telemetry pane
+     *   can attach to any running session.
+     * - If stderr is attached to the live terminal pane, redirect both stdout
+     *   and stderr into /tmp/idrex_telemetry_<pid>.log (falling back to
+     *   /dev/null for stdout if that file cannot be opened) so stray prints
+     *   never corrupt Kitty APC chunks and telemetry is always available.
      */
     if (!isatty(STDERR_FILENO)) {
         g_log_enabled = 1;
         dup2(STDERR_FILENO, STDOUT_FILENO);
         setvbuf(stdout, NULL, _IOLBF, 0);
         setvbuf(stderr, NULL, _IOLBF, 0);
+
+        const char *ext_log = getenv("IDREX_LOG_FILE");
+        if (ext_log && ext_log[0]) {
+            char link_path[sizeof(g_telemetry_path)];
+            int n = snprintf(link_path, sizeof(link_path), "/tmp/idrex_telemetry_%ld.log", (long)getpid());
+            if (n > 0 && (size_t)n < sizeof(link_path)) {
+                unlink(link_path);
+                if (symlink(ext_log, link_path) == 0) {
+                    strncpy(g_telemetry_path, link_path, sizeof(g_telemetry_path) - 1);
+                    g_telemetry_path[sizeof(g_telemetry_path) - 1] = '\0';
+                }
+            }
+        }
     } else {
-        g_log_enabled = 0;
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            close(devnull);
+        char log_path[sizeof(g_telemetry_path)];
+        int n = snprintf(log_path, sizeof(log_path), "/tmp/idrex_telemetry_%ld.log", (long)getpid());
+        int tfd = -1;
+        if (n > 0 && (size_t)n < sizeof(log_path)) {
+            tfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        }
+        if (tfd >= 0) {
+            strncpy(g_telemetry_path, log_path, sizeof(g_telemetry_path) - 1);
+            g_telemetry_path[sizeof(g_telemetry_path) - 1] = '\0';
+            dup2(tfd, STDERR_FILENO);
+            dup2(tfd, STDOUT_FILENO);
+            close(tfd);
+            setvbuf(stdout, NULL, _IOLBF, 0);
+            setvbuf(stderr, NULL, _IOLBF, 0);
+            g_log_enabled = 1;
+        } else {
+            g_log_enabled = 0;
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                close(devnull);
+            }
         }
     }
 
@@ -150,6 +185,10 @@ int rex_tty_init(void) {
         fprintf(stderr, "rex_tty: tcgetattr failed: %s\n", strerror(errno));
         close(g_tty_fd);
         g_tty_fd = -1;
+        if (g_telemetry_path[0] != '\0') {
+            unlink(g_telemetry_path);
+            g_telemetry_path[0] = '\0';
+        }
         return -1;
     }
     g_termios_saved = 1;
@@ -174,6 +213,10 @@ int rex_tty_init(void) {
         close(g_tty_fd);
         g_tty_fd = -1;
         g_termios_saved = 0;
+        if (g_telemetry_path[0] != '\0') {
+            unlink(g_telemetry_path);
+            g_telemetry_path[0] = '\0';
+        }
         return -1;
     }
 
@@ -227,6 +270,10 @@ void rex_tty_shutdown(void) {
         }
         close(g_tty_fd);
         g_tty_fd = -1;
+    }
+    if (g_telemetry_path[0] != '\0') {
+        unlink(g_telemetry_path);
+        g_telemetry_path[0] = '\0';
     }
     g_initialized = 0;
 }

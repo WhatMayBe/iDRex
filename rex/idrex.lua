@@ -216,6 +216,7 @@ closed_flag="$run_dir/closed"
 [ -f "$closed_flag" ] && exit 0
 : > "$log_file"
 exec 2> "$log_file"
+export IDREX_LOG_FILE="$log_file"
 echo $$ > "$self_pid_file"
 
 child=""
@@ -300,6 +301,42 @@ trap 'cleanup' EXIT
 tail -n +1 -F "$log_file" &
 tail_pid=$!
 wait "$tail_pid"
+cleanup
+exit 0
+]]
+
+local telemetry_script = [[
+pid="$1"
+log_file="/tmp/idrex_telemetry_${pid}.log"
+
+if [ ! -e "$log_file" ]; then
+  printf 'No telemetry log found at %s (PID %s).\n' "$log_file" "$pid"
+  printf 'Rebuild/install idrex (`make install`) on this host so running\n'
+  printf 'sessions write live telemetry automatically.\n'
+  printf '\nPress Enter or close this pane.\n'
+  read -r _
+  exit 0
+fi
+
+tail_pid=""
+cleanup() {
+  if [ -n "$tail_pid" ]; then
+    kill -TERM "$tail_pid" 2>/dev/null || true
+    wait "$tail_pid" 2>/dev/null || true
+  fi
+}
+
+trap 'cleanup; exit 0' HUP INT TERM
+trap 'cleanup' EXIT
+
+tail -n 200 -F "$log_file" &
+tail_pid=$!
+
+# Follow while the game process is alive; closing this pane only stops tail,
+# leaving the running game untouched.
+while kill -0 "$pid" 2>/dev/null; do
+  sleep 0.5
+done
 cleanup
 exit 0
 ]]
@@ -620,6 +657,198 @@ rex.action{
   end,
 }
 
+local function basename(path)
+  if type(path) ~= "string" or path == "" then
+    return nil
+  end
+  return path:match("([^/]+)$") or path
+end
+
+local function is_idrex_proc(p)
+  if type(p) ~= "table" then
+    return false, nil
+  end
+  local candidates = {
+    p.name,
+    basename(p.invoked_path),
+    basename(p.path),
+    basename(p.argv0),
+  }
+  for _, c in ipairs(candidates) do
+    if c == "idrex" or c == "rex_gfx_bench" then
+      return true, c
+    end
+  end
+  return false, nil
+end
+
+local function find_running_idrex_blocks(ctx)
+  local ok_view, view = pcall(rex.session.view, {})
+  if not ok_view or type(view) ~= "table" then
+    return {}
+  end
+
+  local focused_block_id = (ctx and ctx.block_id) or resolve_block_id(ctx)
+  local results = {}
+
+  for _, w in ipairs(view.windows or {}) do
+    for _, l in ipairs(w.layers or {}) do
+      for _, b in ipairs(l.blocks or {}) do
+        local ok_proc, proc = pcall(rex.block.call, "com.superlogical.terminal", "process", {
+          block_id = b.block_id,
+        })
+        local ok_st, st = pcall(rex.block.call, "com.superlogical.terminal", "program_status", {
+          block_id = b.block_id,
+        })
+
+        local status_msg = nil
+        local status_pid = nil
+        if ok_st and type(st) == "table" then
+          for _, r in ipairs(st.records or {}) do
+            if type(r) == "table" and r.app == "idrex" and r.state ~= "done" then
+              if r.msg and r.msg ~= "" and not status_msg then
+                status_msg = r.msg
+              end
+              if r.owner and r.owner.pid and not status_pid then
+                status_pid = r.owner.pid
+              end
+            end
+          end
+        end
+
+        local pid = nil
+        local proc_name = nil
+        if ok_proc and type(proc) == "table" then
+          local is_fg, fg_name = is_idrex_proc(proc.foreground)
+          if is_fg and proc.foreground.pid then
+            pid = proc.foreground.pid
+            proc_name = fg_name
+          else
+            local is_ch, ch_name = is_idrex_proc(proc.child)
+            if is_ch and proc.child.pid then
+              pid = proc.child.pid
+              proc_name = ch_name
+            end
+          end
+        end
+
+        if not pid and status_pid then
+          pid = status_pid
+          proc_name = "idrex"
+        end
+
+        if pid then
+          table.insert(results, {
+            block_id     = b.block_id,
+            window_id    = w.window_id,
+            window_label = w.label or "iDRex",
+            pid          = pid,
+            proc_name    = proc_name or "idrex",
+            status_msg   = status_msg,
+            is_focused   = (b.block_id == focused_block_id),
+          })
+        end
+      end
+    end
+  end
+
+  return results
+end
+
+rex.action{
+  name        = "idrex_telemetry",
+  title       = "iDRex: Open Telemetry Pane",
+  description = "Open a live telemetry split pane beside a running iDRex session",
+  category    = "iDRex",
+  keywords    = "doom idrex telemetry stats logs fps debug",
+  args        = {
+    block_id = "string?",
+    ratio    = "number?",
+  },
+  run = function(ctx, args)
+    local running = find_running_idrex_blocks(ctx)
+    local target = nil
+
+    if args.block_id ~= nil and args.block_id ~= "" then
+      for _, entry in ipairs(running) do
+        if entry.block_id == args.block_id then
+          target = entry
+          break
+        end
+      end
+      if not target then
+        error("Block is not running iDRex", 0)
+      end
+    else
+      for _, entry in ipairs(running) do
+        if entry.is_focused then
+          target = entry
+          break
+        end
+      end
+      if not target and #running == 1 then
+        target = running[1]
+      elseif not target and #running > 1 then
+        local items = {}
+        local by_id = {}
+        for _, entry in ipairs(running) do
+          by_id[entry.block_id] = entry
+          table.insert(items, {
+            id       = entry.block_id,
+            title    = entry.window_label,
+            subtitle = entry.status_msg or (entry.proc_name .. " (PID " .. tostring(entry.pid) .. ")"),
+            detail   = "PID " .. tostring(entry.pid),
+            icon     = "terminal",
+          })
+        end
+        local picked = rex.ui.pick{
+          title       = "iDRex — Open Telemetry For…",
+          placeholder = "Choose a running iDRex pane",
+          items       = items,
+        }
+        if picked == nil then return end
+        target = by_id[picked]
+      elseif not target then
+        error("No running iDRex session found in this workspace.", 0)
+      end
+    end
+
+    local ratio = args.ratio or 0.72
+    if ratio < 0.2 then ratio = 0.2 end
+    if ratio > 0.9 then ratio = 0.9 end
+
+    local split_res, err = rex.session.new_split{
+      anchor_id = target.block_id,
+      direction = "horizontal",
+      side      = "after",
+      ratio     = ratio,
+      focus     = false,
+      layout    = rex.layout.block{
+        flavor  = "com.superlogical.terminal.shell",
+        label   = "iDRex Telemetry",
+        options = {
+          shell   = "none",
+          command = { "/bin/sh", "-c", telemetry_script, "_", tostring(target.pid) },
+        },
+      },
+    }
+    if err ~= nil then error(err, 0) end
+
+    focus_new_window(ctx, {
+      window_id = target.window_id,
+      block_ids = { target.block_id },
+    })
+
+    return {
+      window_id          = target.window_id,
+      game_block_id      = target.block_id,
+      telemetry_block_id = split_res and split_res.block_ids and split_res.block_ids[1] or nil,
+      pid                = target.pid,
+    }
+  end,
+}
+
 return {
-  discover_wads = discover_wads,
+  discover_wads             = discover_wads,
+  find_running_idrex_blocks = find_running_idrex_blocks,
 }
