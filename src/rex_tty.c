@@ -17,6 +17,7 @@ static struct termios g_orig_termios;
 static int g_termios_saved = 0;
 static int g_log_enabled = 0;
 static int g_initialized = 0;
+static volatile sig_atomic_t g_enable_status;
 static volatile sig_atomic_t g_resized = 0;
 static volatile sig_atomic_t g_shutting_down = 0;
 static rex_tty_size_t g_cached_size = {80, 24, 0, 0};
@@ -59,9 +60,9 @@ static const char k_enter_seq[] =
     "\x1b[2J\x1b[H";
 
 static const char k_cancel_seq[] = "\x18\x1b\\\x1b[?2026l\x1b[0m";
+static const char k_status_done[] = "\x1b]7501;state=done:app=idrex\x1b\\";
 static const char k_exit_seq[] =
     "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
-    "\x1b]7501;state=done:app=idrex\x1b\\"
     "\x1b[<u"
     "\x1b[?25h"
     "\x1b[?1049l";
@@ -75,6 +76,7 @@ static void handle_fatal_signal(int sig) {
     /* No allocation, stdio or potentially long drains from a signal handler. */
     if (g_tty_fd >= 0) {
         write(g_tty_fd, k_cancel_seq, sizeof(k_cancel_seq) - 1);
+        if (g_enable_status) write(g_tty_fd, k_status_done, sizeof(k_status_done) - 1);
         write(g_tty_fd, k_exit_seq, sizeof(k_exit_seq) - 1);
         if (g_termios_saved) tcsetattr(g_tty_fd, TCSANOW, &g_orig_termios);
     }
@@ -134,8 +136,9 @@ static void write_best_effort(int fd, const char *data, size_t len) {
     }
 }
 
-int rex_tty_init(void) {
+int rex_tty_init(int enable_status) {
     if (g_initialized) return 0;
+    g_enable_status = enable_status;
 
     /*
      * Open /dev/tty directly instead of writing frames to STDOUT_FILENO.
@@ -294,6 +297,7 @@ void rex_tty_shutdown(void) {
             if (!rex_tty_drain(100)) {
                 write_best_effort(g_tty_fd, k_cancel_seq, sizeof(k_cancel_seq) - 1);
             }
+            if (g_enable_status) write_best_effort(g_tty_fd, k_status_done, sizeof(k_status_done) - 1);
             write_best_effort(g_tty_fd, k_exit_seq, sizeof(k_exit_seq) - 1);
         }
         if (g_termios_saved) {

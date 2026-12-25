@@ -7,13 +7,14 @@
 #include "kitty_gfx.h"
 #include "kitty_input.h"
 #include "m_controls.h"
+#include "rex_args.h"
 #include "rex_audio_srv.h"
 #include "rex_sound.h"
 #include "rex_status.h"
 #include "rex_tty.h"
+#include "rex_wad.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -22,12 +23,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define IDREX_VERSION "0.2.0"
-#define IDREX_FEATURES "pwad,telemetry,audio"
+#define IDREX_FEATURES "pwad,telemetry,audio,list-wads,save-dir"
 
 /* Rex-specific runtime options stripped before forwarding argv to Doom. */
 static int g_target_fps = 35;
@@ -155,7 +155,7 @@ static void emit_doom_status(double fps) {
  * -------------------------------------------------------------------------- */
 
 void DG_Init(void) {
-    if (rex_tty_init() != 0) {
+    if (rex_tty_init(g_enable_status) != 0) {
         fprintf(stderr, "idrex: failed to initialize /dev/tty\n");
         exit(1);
     }
@@ -273,7 +273,7 @@ void DG_DrawFrame(void) {
     }
 
     /* Rate-limited internally (~4 Hz titlebar, ~2 Hz OSC 7501 status). */
-    update_window_title(now);
+    if (g_enable_status) update_window_title(now);
     emit_doom_status(g_last_fps);
 }
 
@@ -345,284 +345,6 @@ void I_Error(char *format, ...) {
     idrex_engine_error("%s", message);
 }
 
-static int file_exists(const char *path) {
-    struct stat st;
-    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
-}
-
-static int has_wad_ext(const char *name) {
-    size_t len = strlen(name);
-    return (len > 4 && strcasecmp(name + len - 4, ".wad") == 0);
-}
-
-typedef enum {
-    WAD_KIND_UNKNOWN = 0,
-    WAD_KIND_IWAD,
-    WAD_KIND_PWAD
-} wad_kind_t;
-
-static uint32_t read_u32_le(const unsigned char *p) {
-    return ((uint32_t)p[0])
-         | ((uint32_t)p[1] << 8)
-         | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
-}
-
-static int is_doom2_map_lump(const unsigned char *name) {
-    /* MAP01..MAP99, padded with NUL or space. */
-    return toupper(name[0]) == 'M'
-        && toupper(name[1]) == 'A'
-        && toupper(name[2]) == 'P'
-        && isdigit(name[3])
-        && isdigit(name[4])
-        && (name[5] == '\0' || name[5] == ' ');
-}
-
-static int is_doom1_map_lump(const unsigned char *name) {
-    /* E1M1..E9M9, padded with NUL or space. */
-    return toupper(name[0]) == 'E'
-        && name[1] >= '1' && name[1] <= '9'
-        && toupper(name[2]) == 'M'
-        && name[3] >= '1' && name[3] <= '9'
-        && (name[4] == '\0' || name[4] == ' ');
-}
-
-static wad_kind_t inspect_wad_file(const char *path, int *out_is_doom2_map) {
-    if (out_is_doom2_map) {
-        *out_is_doom2_map = -1;
-    }
-
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        return WAD_KIND_UNKNOWN;
-    }
-
-    unsigned char hdr[12];
-    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
-        fclose(f);
-        return WAD_KIND_UNKNOWN;
-    }
-
-    if (memcmp(hdr, "IWAD", 4) == 0) {
-        fclose(f);
-        return WAD_KIND_IWAD;
-    }
-    if (memcmp(hdr, "PWAD", 4) != 0) {
-        fclose(f);
-        return WAD_KIND_UNKNOWN;
-    }
-
-    if (out_is_doom2_map != NULL) {
-        uint32_t numlumps = read_u32_le(hdr + 4);
-        uint32_t infotableofs = read_u32_le(hdr + 8);
-        if (numlumps > 4096) {
-            numlumps = 4096;
-        }
-        if (fseek(f, (long)infotableofs, SEEK_SET) == 0) {
-            unsigned char entry[16];
-            for (uint32_t i = 0; i < numlumps; i++) {
-                if (fread(entry, 1, sizeof(entry), f) != sizeof(entry)) {
-                    break;
-                }
-                if (is_doom2_map_lump(entry + 8)) {
-                    *out_is_doom2_map = 1;
-                    break;
-                }
-                if (is_doom1_map_lump(entry + 8)) {
-                    *out_is_doom2_map = 0;
-                    break;
-                }
-            }
-        }
-    }
-
-    fclose(f);
-    return WAD_KIND_PWAD;
-}
-
-typedef struct {
-    char storage[4][1024];
-    const char *dirs[12];
-    size_t count;
-} wad_search_dirs_t;
-
-static void add_search_dir(wad_search_dirs_t *sd, const char *dir) {
-    if (!dir || !dir[0] || sd->count >= (sizeof(sd->dirs) / sizeof(sd->dirs[0]))) {
-        return;
-    }
-    sd->dirs[sd->count++] = dir;
-}
-
-static void build_wad_search_dirs(wad_search_dirs_t *sd) {
-    memset(sd, 0, sizeof(*sd));
-
-    const char *env_idrex = getenv("IDREX_WAD_DIR");
-    const char *env_doom = getenv("DOOMWADDIR");
-    const char *env_xdg = getenv("XDG_DATA_HOME");
-    const char *env_home = getenv("HOME");
-
-    if (env_xdg && env_xdg[0]) {
-        snprintf(sd->storage[0], sizeof(sd->storage[0]), "%s/idrex/wads", env_xdg);
-        snprintf(sd->storage[1], sizeof(sd->storage[1]), "%s/idrex/pwads", env_xdg);
-    } else if (env_home && env_home[0]) {
-        snprintf(sd->storage[0], sizeof(sd->storage[0]), "%s/.local/share/idrex/wads", env_home);
-        snprintf(sd->storage[1], sizeof(sd->storage[1]), "%s/.local/share/idrex/pwads", env_home);
-    }
-    if (env_home && env_home[0]) {
-        snprintf(sd->storage[2], sizeof(sd->storage[2]), "%s/Library/Application Support/idrex/wads", env_home);
-        snprintf(sd->storage[3], sizeof(sd->storage[3]), "%s/Library/Application Support/idrex/pwads", env_home);
-    }
-
-    add_search_dir(sd, "./wads");
-    add_search_dir(sd, "./pwads");
-    add_search_dir(sd, env_idrex);
-    add_search_dir(sd, env_doom);
-    add_search_dir(sd, sd->storage[0][0] ? sd->storage[0] : NULL);
-    add_search_dir(sd, sd->storage[1][0] ? sd->storage[1] : NULL);
-    add_search_dir(sd, sd->storage[2][0] ? sd->storage[2] : NULL);
-    add_search_dir(sd, sd->storage[3][0] ? sd->storage[3] : NULL);
-    add_search_dir(sd, "/opt/homebrew/share/idrex/wads");
-    add_search_dir(sd, "/usr/local/share/idrex/wads");
-}
-
-static int resolve_wad_path(const char *arg, char *out_path, size_t out_size) {
-    if (!arg || !arg[0]) {
-        return 0;
-    }
-
-    if (strchr(arg, '/') != NULL || file_exists(arg)) {
-        int n = snprintf(out_path, out_size, "%s", arg);
-        return (n > 0 && (size_t)n < out_size) ? 1 : 0;
-    }
-
-    wad_search_dirs_t sd;
-    build_wad_search_dirs(&sd);
-
-    for (size_t i = 0; i < sd.count; i++) {
-        char candidate[1024];
-        int cn = snprintf(candidate, sizeof(candidate), "%s/%s", sd.dirs[i], arg);
-        if (cn > 0 && (size_t)cn < sizeof(candidate) && file_exists(candidate)) {
-            int n = snprintf(out_path, out_size, "%s", candidate);
-            return (n > 0 && (size_t)n < out_size) ? 1 : 0;
-        }
-
-        DIR *dp = opendir(sd.dirs[i]);
-        if (!dp) continue;
-        struct dirent *ent;
-        while ((ent = readdir(dp)) != NULL) {
-            if (strcasecmp(ent->d_name, arg) == 0) {
-                cn = snprintf(candidate, sizeof(candidate), "%s/%s", sd.dirs[i], ent->d_name);
-                if (cn > 0 && (size_t)cn < sizeof(candidate) && file_exists(candidate)) {
-                    closedir(dp);
-                    int n = snprintf(out_path, out_size, "%s", candidate);
-                    return (n > 0 && (size_t)n < out_size) ? 1 : 0;
-                }
-            }
-        }
-        closedir(dp);
-    }
-
-    return 0;
-}
-
-static int find_wad_in_dir(
-    const char *dir,
-    int exclude_shareware,
-    int prefer_doom2,
-    char *out_path,
-    size_t out_size
-) {
-    static const char *const k_pref_default[] = {
-        "doom.wad", "doomu.wad", "doom2.wad", "freedoom1.wad", "freedoom2.wad",
-        "doom1.wad", "tnt.wad", "plutonia.wad", "freedm.wad", "chex.wad", "hacx.wad",
-    };
-    static const char *const k_pref_doom2[] = {
-        "doom2.wad", "freedoom2.wad", "tnt.wad", "plutonia.wad", "freedm.wad",
-        "doom.wad", "doomu.wad", "freedoom1.wad", "hacx.wad", "chex.wad",
-    };
-    static const char *const k_pref_doom1[] = {
-        "doom.wad", "doomu.wad", "freedoom1.wad", "doom2.wad", "freedoom2.wad",
-        "tnt.wad", "plutonia.wad", "freedm.wad", "hacx.wad", "chex.wad",
-    };
-
-    const char *const *k_preferred = k_pref_default;
-    size_t n_pref = sizeof(k_pref_default) / sizeof(k_pref_default[0]);
-    if (prefer_doom2 == 1) {
-        k_preferred = k_pref_doom2;
-        n_pref = sizeof(k_pref_doom2) / sizeof(k_pref_doom2[0]);
-    } else if (prefer_doom2 == 0) {
-        k_preferred = k_pref_doom1;
-        n_pref = sizeof(k_pref_doom1) / sizeof(k_pref_doom1[0]);
-    }
-
-    DIR *dp = opendir(dir);
-    if (!dp) return 0;
-
-    int best_rank = (int)n_pref + 1;
-    char best_name[256] = "";
-    struct dirent *ent;
-    while ((ent = readdir(dp)) != NULL) {
-        if (!has_wad_ext(ent->d_name)) continue;
-        if (exclude_shareware && strcasecmp(ent->d_name, "doom1.wad") == 0) {
-            continue;
-        }
-
-        char candidate[1024];
-        int cn = snprintf(candidate, sizeof(candidate), "%s/%s", dir, ent->d_name);
-        if (cn <= 0 || (size_t)cn >= sizeof(candidate) || !file_exists(candidate)) {
-            continue;
-        }
-        /* Never mistake a dropped PWAD for a base IWAD. */
-        if (inspect_wad_file(candidate, NULL) != WAD_KIND_IWAD) {
-            continue;
-        }
-
-        int rank = (int)n_pref;
-        for (size_t i = 0; i < n_pref; i++) {
-            if (strcasecmp(ent->d_name, k_preferred[i]) == 0) {
-                rank = (int)i;
-                break;
-            }
-        }
-        if (rank < best_rank) {
-            best_rank = rank;
-            strncpy(best_name, ent->d_name, sizeof(best_name) - 1);
-            best_name[sizeof(best_name) - 1] = '\0';
-        }
-    }
-    closedir(dp);
-
-    if (!best_name[0]) return 0;
-    int n = snprintf(out_path, out_size, "%s/%s", dir, best_name);
-    return (n > 0 && (size_t)n < out_size) ? 1 : 0;
-}
-
-static int find_default_iwad(
-    int exclude_shareware,
-    int prefer_doom2,
-    char *out_path,
-    size_t out_size
-) {
-    wad_search_dirs_t sd;
-    build_wad_search_dirs(&sd);
-
-    for (size_t i = 0; i < sd.count; i++) {
-        if (find_wad_in_dir(sd.dirs[i], exclude_shareware, prefer_doom2, out_path, out_size)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static char *dup_str(const char *s) {
-    size_t len = strlen(s) + 1;
-    char *copy = (char *)malloc(len);
-    if (copy) {
-        memcpy(copy, s, len);
-    }
-    return copy;
-}
-
 static void shutdown_audio(void) {
     I_ShutdownSound();
     rex_sound_set_sink(NULL, NULL);
@@ -656,10 +378,10 @@ static void print_usage(const char *prog) {
         "idrex %s (%s)\n"
         "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--no-status]\n"
         "       [--audio] [--audio-pcm-port PORT] [--audio-ws-port PORT] [--audio-open]\n"
-        "       [--save-dir PATH] [--version] [--rex-help] [doom args...]\n"
+        "       [--save-dir PATH] [--list-wads] [--version] [--rex-help] [doom args...]\n"
         "Saves are separate per game and mod set. Use --save-dir .savegame for old slots.\n"
         "Run with no flags after `make install` to auto-discover your installed IWAD.\n"
-        "Pass `-iwad game.wad` or `-file my_mod.wad` explicitly; PWADs placed in\n"
+        "Pass `-iwad game.wad` or `-file my_mod.wad` explicitly. PWADs placed in\n"
         "`~/.local/share/idrex/wads/` or `pwads/` are supported automatically.\n",
         IDREX_VERSION,
         IDREX_FEATURES,
@@ -668,126 +390,103 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
-    char **doom_argv = (char **)malloc((size_t)(argc + 8) * sizeof(char *));
-    char **owned_strs = (char **)malloc((size_t)(argc + 8) * sizeof(char *));
-    if (!doom_argv || !owned_strs) {
-        free(doom_argv);
-        free(owned_strs);
-        return 1;
-    }
+    /* Extra space for -nogui, an auto-selected IWAD, -file, and the sentinel. */
+    char **doom_argv = calloc((size_t)argc + 6, sizeof(*doom_argv));
+    char **mods = calloc((size_t)argc, sizeof(*mods));
+    char *base = NULL;
+    int mod_count = 0, hint = -1, result = 1;
+    if (!doom_argv || !mods) goto done;
 
     int doom_argc = 0;
-    int owned_count = 0;
-    int has_iwad = 0;
-    int has_file = 0;
-    int pwad_is_doom2 = -1;
     doom_argv[doom_argc++] = argv[0];
     doom_argv[doom_argc++] = "-nogui";
-
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
-            g_target_fps = atoi(argv[++i]);
-            if (g_target_fps < 1) g_target_fps = 1;
-        } else if (strcmp(argv[i], "--save-dir") == 0) {
-            if (i + 1 == argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--fps")) {
+            if (!rex_int_arg(arg, argv[++i], 1, INT_MAX, &g_target_fps)) goto done;
+        } else if (!strcmp(arg, "--save-dir")) {
+            if (!argv[i + 1] || !argv[i + 1][0] || argv[i + 1][0] == '-') {
                 fprintf(stderr, "idrex: --save-dir needs a directory\n");
-                for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
-                free(owned_strs);
-                free(doom_argv);
-                return 1;
+                goto done;
             }
             doom_argv[doom_argc++] = argv[i];
             doom_argv[doom_argc++] = argv[++i];
-        } else if (strcmp(argv[i], "--no-zlib") == 0) {
+        } else if (!strcmp(arg, "--no-zlib")) {
             g_use_zlib = 0;
-        } else if (strcmp(argv[i], "--halfblock") == 0) {
+        } else if (!strcmp(arg, "--halfblock")) {
             g_use_halfblock = 1;
-        } else if (strcmp(argv[i], "--no-status") == 0) {
+        } else if (!strcmp(arg, "--no-status")) {
             g_enable_status = 0;
-        } else if (strcmp(argv[i], "--audio") == 0) {
+        } else if (!strcmp(arg, "--audio") || !strcmp(arg, "--audio-open")) {
             g_enable_audio = 1;
-        } else if (strcmp(argv[i], "--audio-open") == 0) {
+            if (!strcmp(arg, "--audio-open")) g_audio_open = 1;
+        } else if (!strcmp(arg, "--audio-pcm-port") || !strcmp(arg, "--audio-ws-port")) {
+            int *port = !strcmp(arg, "--audio-pcm-port") ? &g_audio_pcm_port : &g_audio_ws_port;
+            if (!rex_int_arg(arg, argv[++i], 0, 65535, port)) goto done;
             g_enable_audio = 1;
-            g_audio_open = 1;
-        } else if (strcmp(argv[i], "--audio-pcm-port") == 0 && i + 1 < argc) {
-            g_enable_audio = 1;
-            g_audio_pcm_port = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--audio-ws-port") == 0 && i + 1 < argc) {
-            g_enable_audio = 1;
-            g_audio_ws_port = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--version") == 0) {
+        } else if (!strcmp(arg, "--version")) {
             printf("idrex %s (%s)\n", IDREX_VERSION, IDREX_FEATURES);
-            for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
-            free(owned_strs);
-            free(doom_argv);
-            return 0;
-        } else if (strcmp(argv[i], "--rex-help") == 0) {
+            result = 0;
+            goto done;
+        } else if (!strcmp(arg, "--rex-help")) {
             print_usage(argv[0]);
-            for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
-            free(owned_strs);
-            free(doom_argv);
-            return 0;
-        } else if (strcmp(argv[i], "-iwad") == 0 && i + 1 < argc) {
-            const char *raw = argv[++i];
-            char resolved[1024];
-            const char *use_path = resolve_wad_path(raw, resolved, sizeof(resolved)) ? resolved : raw;
-            int map_hint = -1;
-            wad_kind_t kind = inspect_wad_file(use_path, &map_hint);
-            char *owned = dup_str(use_path);
-            if (!owned) {
-                for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
-                free(owned_strs);
-                free(doom_argv);
-                return 1;
+            result = 0;
+            goto done;
+        } else if (!strcmp(arg, "--list-wads")) {
+            rex_wad_list();
+            result = 0;
+            goto done;
+        } else if (!strcasecmp(arg, "-iwad") || !strcasecmp(arg, "-file")) {
+            int is_iwad = !strcasecmp(arg, "-iwad");
+            if (!argv[i + 1] || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+                fprintf(stderr, "idrex: %s needs a file\n", arg);
+                goto done;
             }
-            owned_strs[owned_count++] = owned;
-
-            if (kind == WAD_KIND_PWAD) {
-                /* Promote PWAD passed via -iwad to -file so a matching base IWAD is auto-loaded. */
-                doom_argv[doom_argc++] = "-file";
-                doom_argv[doom_argc++] = owned;
-                has_file = 1;
-                if (pwad_is_doom2 < 0 && map_hint >= 0) {
-                    pwad_is_doom2 = map_hint;
+            do {
+                int map_hint;
+                wad_kind_t kind;
+                char *path = rex_wad_resolve(argv[++i], &kind, &map_hint);
+                if (!path) goto done;
+                if (is_iwad && kind != WAD_KIND_PWAD) {
+                    if (base) {
+                        fprintf(stderr, "idrex: specify just one base IWAD\n");
+                        free(path);
+                        goto done;
+                    }
+                    base = path;
+                } else {
+                    /* A PWAD chosen as the game also needs an automatic base. */
+                    mods[mod_count++] = path;
+                    if (access(path, R_OK) != 0) {
+                        fprintf(stderr, "idrex: cannot read mod '%s'\n", path);
+                        goto done;
+                    }
+                    if (hint < 0) hint = map_hint;
                 }
-            } else {
-                doom_argv[doom_argc++] = "-iwad";
-                doom_argv[doom_argc++] = owned;
-                has_iwad = 1;
-            }
-        } else if (strcmp(argv[i], "-file") == 0) {
-            has_file = 1;
-            doom_argv[doom_argc++] = argv[i];
-            while (i + 1 < argc && argv[i + 1][0] != '-') {
-                const char *raw = argv[++i];
-                char resolved[1024];
-                const char *use_path = resolve_wad_path(raw, resolved, sizeof(resolved)) ? resolved : raw;
-                int map_hint = -1;
-                (void)inspect_wad_file(use_path, &map_hint);
-                if (pwad_is_doom2 < 0 && map_hint >= 0) {
-                    pwad_is_doom2 = map_hint;
-                }
-                char *owned = dup_str(use_path);
-                if (!owned) {
-                    for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
-                    free(owned_strs);
-                    free(doom_argv);
-                    return 1;
-                }
-                owned_strs[owned_count++] = owned;
-                doom_argv[doom_argc++] = owned;
-            }
+            } while (!is_iwad && argv[i + 1] && argv[i + 1][0] != '-');
         } else {
             doom_argv[doom_argc++] = argv[i];
         }
     }
 
-    char discovered_wad[1024];
-    if (!has_iwad && find_default_iwad(has_file, pwad_is_doom2, discovered_wad, sizeof(discovered_wad))) {
+    if (!base) base = rex_wad_find_base(mod_count != 0, hint);
+    if (base) {
         doom_argv[doom_argc++] = "-iwad";
-        doom_argv[doom_argc++] = discovered_wad;
+        doom_argv[doom_argc++] = base;
+    }
+    /* Upstream only consumes the first -file group. Preserve every mod in
+     * the user's order even when the groups were separated by other flags. */
+    if (mod_count) {
+        doom_argv[doom_argc++] = "-file";
+        for (int i = 0; i < mod_count; ++i) doom_argv[doom_argc++] = mods[i];
     }
     doom_argv[doom_argc] = NULL;
+
+    if (g_enable_audio && ((!g_audio_ws_port && (!g_audio_pcm_port || g_audio_open)) ||
+                           g_audio_pcm_port == g_audio_ws_port)) {
+        fprintf(stderr, "idrex: enable distinct audio ports and a WebSocket port for --audio-open\n");
+        goto done;
+    }
 
     if (g_enable_audio) {
         rex_audio_srv_config_t acfg = {
@@ -825,8 +524,12 @@ int main(int argc, char **argv) {
     kitty_gfx_destroy(g_gfx);
     g_gfx = NULL;
     rex_tty_shutdown();
-    for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
-    free(owned_strs);
+    result = 0;
+
+done:
+    for (int i = 0; i < mod_count; ++i) free(mods[i]);
+    free(base);
+    free(mods);
     free(doom_argv);
-    return 0;
+    return result;
 }

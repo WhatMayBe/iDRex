@@ -2,78 +2,88 @@
 
 Yes, [Rex](https://www.superlogical.com/rex/docs) runs Doom.
 
-[doomgeneric](https://github.com/ozkl/doomgeneric) backend over standard terminal protocols (Kitty Graphics, Kitty Keyboard, `DEC 2026`, `OSC 7501`) via [`libghostty`](https://ghostty.org/)—builds with just a C compiler and `zlib` (no graphics or multimedia libraries needed), and works on any local or remote Rex server from Mac and iOS, with Freedoom and classic id Software WADs. Once Rex ships GUI blocks, we'll aim higher than Doom in a terminal.
+iDRex connects [doomgeneric](https://github.com/ozkl/doomgeneric) to Rex through Kitty Graphics, Kitty Keyboard, synchronized output, and Rex program status. Run the game on a Mac or Linux server and play from a local or remote Rex client. The terminal carries video and input. Optional sound effects travel separately.
 
 ## Setup
 
-Rex separates the **server** (where Doom runs) from the **client** (the app you look at):
+### 1. Install on the game server
 
-| Machine | Install | Required? |
-| --- | --- | --- |
-| **Rex Server** (local Mac, or remote Mac/Linux host) | `make install` (`idrex`, `rex_gfx_bench`, free WADs) | **Yes** |
-| **Rex Client** (your Mac running Rex.app) | `~/.config/rex/idrex.lua` + `require("idrex")` | Optional (adds Command Palette launcher) |
-
-*Playing locally? Your Mac is both server and client.*
-
-### Prerequisites (on the Rex server)
-
-- **macOS:** `xcode-select --install` (`clang`, `make`, `zlib`, `curl`, `unzip`)
-- **Linux (Debian/Ubuntu):** `sudo apt install clang make zlib1g-dev curl unzip git` *(or `make CC=gcc`)*
-- **[Rex](https://www.superlogical.com/rex/docs)** `1.0.1+` (or any Kitty Graphics + Kitty Keyboard terminal)
-
-### 1. Install on the Rex server
+On macOS, run `xcode-select --install` to get the build tools. On Debian or Ubuntu, run `sudo apt install clang make zlib1g-dev curl unzip git`. Use [Rex](https://www.superlogical.com/rex/docs) 1.0.1+ or a terminal with Kitty Graphics and Kitty Keyboard support.
 
 ```sh
 git clone https://github.com/WhatMayBe/iDRex.git
 cd iDRex
-make install
+make -j4 install
 ```
 
-Fetches `ozkl/doomgeneric` and free IWADs (`doom1.wad`, `freedoom1.wad`, `freedoom2.wad`, `freedm.wad`, `hacx.wad`), builds `idrex` and `rex_gfx_bench`, and installs into `~/.local/bin`, `~/.local/share/idrex/wads`, and `~/.config/rex/idrex.lua` (no `sudo`). Ensure `~/.local/bin` is on `PATH`. Update with `make update`; remove with `make uninstall` (preserves custom WADs).
+Installation fetches the pinned [engine revision](scripts/fetch_deps.sh) and checks the [SHA-256 hashes](scripts/wads.sha256) of the five bundled game files. It installs the binaries in `~/.local/bin`, the WADs in `~/.local/share/idrex/wads`, and the launcher in `~/.config/rex/idrex.lua`. On macOS it also installs `idrex_audio`. Add `~/.local/bin` to `PATH`.
 
-### 2. (Optional) Enable Command Palette on your Rex client
+Update with `make update`. `make uninstall` preserves custom WADs, mods, and saves. If a cached dependency differs from the pinned copy, move it aside before retrying. The fetcher leaves the existing file in place.
 
-- **Local Mac** (`idrex.lua` is already in `~/.config/rex/`):
-  ```sh
-  echo 'require("idrex")' >> ~/.config/rex/init.lua
-  rex config reload
-  ```
-- **Remote server** (run on your client Mac):
-  ```sh
-  mkdir -p ~/.config/rex
-  curl -fsSL https://raw.githubusercontent.com/WhatMayBe/iDRex/main/rex/idrex.lua -o ~/.config/rex/idrex.lua
-  echo 'require("idrex")' >> ~/.config/rex/init.lua
-  rex config reload
-  ```
+### 2. Enable the optional Command Palette launcher
+
+A Mac running both Rex and the game already has the launcher after installation. For a remote game server, first copy [rex/idrex.lua](rex/idrex.lua) from the same checkout to `~/.config/rex/idrex.lua` on the client Mac.
+
+Enable the launcher once on the client.
+
+```sh
+echo 'require("idrex")' >> ~/.config/rex/init.lua
+rex config reload
+```
 
 ### 3. Play
 
-- **Command Palette:** **`iDRex: Play…`** (or **`iDRex: Graphics & Input Benchmark`**)
-- **Rex CLI:** `rex do idrex`
-- **Shell on server:** `idrex`
+Choose **iDRex: Play…** in the Command Palette, run `rex do idrex`, or type `idrex` on the server. For diagnostics, use **iDRex: Graphics & Input Benchmark** or **iDRex: Open Telemetry Pane**.
 
-Flags: `--fps N` (default `35`), `--halfblock` (24-bit ANSI fallback), `--no-zlib`, `--no-status`, `--audio`, `--audio-open`, `--rex-help`. Drop extra IWADs (`doom.wad`, `doom2.wad`, `tnt.wad`, `plutonia.wad`) or PWADs into `~/.local/share/idrex/wads/` (or `pwads/`) on the server and they appear in **`iDRex: Play…`**.
+`idrex --rex-help` lists the terminal options. The default cap is 35 fps. Use `--fps 25` to reduce bandwidth, `--halfblock` for terminals without Kitty Graphics, `--no-zlib` for uncompressed frames, or `--no-status` to suppress the tab title and program status.
 
-## Audio (Experimental)
+## Games, mods, and saves
 
-Opt-in 22.05 kHz stereo sound-effects mixer built directly into `idrex` (no external audio libraries needed) and streamed out-of-band over Rex's tunnel (`com.superlogical.tunnel`). **`iDRex: Play with Audio…`** automatically uses the native macOS CoreAudio receiver (`idrex_audio`) on Mac—auto-forwarding remote servers and cleaning up both receiver and tunnel on exit—and falls back to the browser `AudioWorklet` player on iOS or clients without `idrex_audio`.
+Put games in `~/.local/share/idrex/wads/` and mods in `~/.local/share/idrex/pwads/` on the server. Both directories are searched. `idrex --list-wads` prints the type and absolute path of each recognized file without starting Doom. Hosts with `rex.exec.session` and a current iDRex binary use the same header-based discovery in the picker. Older hosts infer types from names and folders.
 
 ```sh
-# Native macOS CoreAudio receiver (zero browser tab):
-idrex --audio
-# On your Mac (add `rex -S myhost forward new -L 1993:127.0.0.1:1993` if remote):
-idrex_audio --port 1993 --buffer-ms 70 --exit-on-eof
+idrex -iwad freedoom1.wad
+idrex -iwad freedoom2.wad -file first.wad "my mod.wad"
+idrex -file episode.wad
+```
 
-# Or browser AudioWorklet player (Mac + iOS, auto-forwarded by `rex open`):
+Each base game and ordered set of mods has its own save slots. Moving or renaming identical data keeps the same slots. Changing content or mod order selects another directory under `$XDG_DATA_HOME/idrex/saves/`, or `~/.local/share/idrex/saves/` by default. The startup log prints the selected directory.
+
+**Existing saves stay in place.** To open old shared slots, select the matching game and mods and pass `--save-dir .savegame` from the original working directory. For games previously started from the palette, use `--save-dir "$HOME/.local/share/idrex/.savegame"` or `rex do idrex save_dir=.savegame`. The override also writes new saves there.
+
+## Audio (experimental)
+
+**iDRex: Play with Audio…** uses a local `idrex_audio` receiver on supported Mac clients and forwards remote sessions through Rex. Other clients open the browser player. On a client Mac that only has the Lua launcher, run `make idrex_audio` from a checkout and install that binary in `~/.local/bin` to use native audio.
+
+```sh
+# Start the game on the server
+idrex --audio
+
+# Run on the Mac in a separate terminal for remote games
+rex -S myhost forward new -L 1993:127.0.0.1:1993
+
+# Start the native receiver in another terminal on the Mac
+idrex_audio --port 1993 --connect-timeout 15
+
+# Or start the game with the browser player and click Start Audio
 idrex --audio-open
 ```
 
-**Platform limitations:**
-- **No native terminal/Rex audio protocol yet:** Rex 1.0.1 has no PTY audio escape sequence or audio block, so sound rides out-of-band over `com.superlogical.tunnel` instead of inside the terminal pane.
-- **SFX only:** Decodes Doom DMX sound effects; MIDI/MUS background music is not yet implemented.
-- **Browser autoplay & iOS backgrounding:** `--audio-open` requires one click on **Start Audio** in the opened tab, and iOS Safari may suspend audio if backgrounded.
-- **macOS-only native receiver:** `idrex_audio` uses CoreAudio (`AudioToolbox`) and needs a `rex forward` tunnel for remote hosts.
-- **~105–125 ms latency & shared-link congestion:** Fixed 70 ms jitter buffer lags video slightly (~70–85 ms), and high-FPS video on a slow link can starve audio on the shared tunnel (lower `--fps`).
+Both receivers start with a 60 ms buffer and adjust between 40 and 160 ms. For a fixed target, pass `--buffer-ms 70` to the native client or turn off automatic adjustment in the browser. The native client retries interrupted streams. `--exit-on-eof` stops after an established stream ends. `--connect-timeout` bounds the wait for a complete packet at startup and on reconnection.
+
+The mixer streams sound effects only. Audio can lag video on a congested tunnel. Lower `--fps` to reduce traffic. Safari may suspend a background tab on iOS. See [audio transport and buffering](docs/04_audio_streaming_and_sync.md) for protocol details and historical measurements.
+
+## Development and testing
+
+```sh
+make -j4                          # Build the binaries and fetch only the engine
+./scripts/fetch_deps.sh --freedoom-only
+make -j4 test
+```
+
+Tests use Python 3.9+, disposable terminals and homes, loopback sockets, and silent audio fixtures. Node.js and Lua enable the browser and launcher tests. Without both Freedoom IWADs the gameplay tests skip. Set `IDREX_TEST_WADS` to reuse a directory containing `freedoom1.wad` and `freedoom2.wad`. Native receiver tests run on macOS with output disabled.
+
+[Architecture and subsystem notes](docs/README.md) describe the renderer, keyboard protocol, save layout, and audio paths.
 
 ## Controls
 
@@ -99,6 +109,6 @@ idrex --audio-open
 
 ## License
 
-- **Original code in this repo** (`src/`, `rex/`, `scripts/`, `docs/`, `Makefile`): **MIT** — see [`LICENSE`](LICENSE).
+- **Original code in this repo** (`src/`, `rex/`, `web/`, `tests/`, `scripts/`, `docs/`, `Makefile`): **MIT** — see [`LICENSE`](LICENSE).
 - **Compiled `idrex` binaries:** **GPL-2.0** (linked against `ozkl/doomgeneric`).
 - **Game data:** Free IWADs are fetched at build time under their respective licenses (e.g. Freedoom: BSD-3-Clause; Doom Shareware: id Software shareware; Hacx 1.2: freeware). Commercial IWADs are not included.

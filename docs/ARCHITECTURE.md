@@ -16,19 +16,22 @@
 
 Because `idrex` speaks standard terminal escape sequences over a POSIX PTY, it never links against Rex itself—yet automatically inherits Rex's session persistence, remote streaming, and multi-device attach.
 
-## Key Design Decisions
+## Source map
 
-| File | What it solves |
-|---|---|
-| [`src/rex_tty.c`](../src/rex_tty.c) | Opens `/dev/tty` directly so Doom's `printf()` and our `stderr` logs never corrupt Kitty APC image frames. Switches the PTY to raw non-blocking mode (`ICANON`, `ECHO`, `ISIG`, `IXON` off), enters the alternate screen (`DEC 1049`), hides the cursor (`DEC 25`), pushes Kitty Keyboard mode (`CSI > 11 u`: flags `1 \| 2 \| 8`), and restores everything cleanly on exit/signals. Uses `select(2)` instead of `poll(2)` because macOS/XNU returns `POLLNVAL (0x20)` instead of `POLLOUT` on `/dev/tty`. |
-| [`src/kitty_gfx.c`](../src/kitty_gfx.c) | Packs `0x00RRGGBB` → RGB24 (`192 KB`), optionally zlib-compresses (`o=z`), base64-encodes, and writes 4 KB Kitty APC chunks with direct inline transfer (`t=d`, safe across remote Rex servers), fixed image slot reuse (`i=1`), and quiet mode (`q=2`). Brackets each frame in `DEC 2026` synchronized output to eliminate tearing. Uses Rex's reported cell pixel dimensions to fit an exact centered `4:3` rectangle (fixing Doom's `320×200` non-square pixel aspect ratio). Skips identical frames via FNV-1a and drops frames before writing when the PTY isn't ready. Includes `--halfblock` (`▀`, 24-bit ANSI) fallback. |
-| [`src/kitty_input.c`](../src/kitty_input.c) | Parses Kitty Keyboard Protocol press/repeat/release CSI sequences (`event_type` `1`/`2`/`3`), ignores OS repeats (`2`), and refcounts physical keys mapped to aliased Doom bindings (e.g. `W` and `↑` → `KEY_UPARROW`). Enabling flag `8` (`CSI > 11 u`, "report all keys as escape codes") is essential—without it, plain `WASD` still arrives as legacy ASCII bytes with no key-release event, so pressing an arrow key stops OS key-repeat and drops `W`. Falls back to legacy ASCII/SS3 input with a 120 ms auto-release timer for clients without Kitty keyboard encoding. |
-| [`src/rex_status.c`](../src/rex_status.c) | Emits rate-limited (~2 Hz) `OSC 7501` Program Status reports (`app=idrex`, `state`, `progress`, base64 `msg`) so Rex displays live level/HP/FPS in tab headers, the session picker, and Lua event listeners. |
-| [`src/rex_gfx_bench.c`](../src/rex_gfx_bench.c) | Standalone 320×200 renderer & input harness for benchmarking Rex throughput (`--burst`) and inspecting raw Kitty Keyboard press/release events before running Doom. |
-| [`src/doomgeneric_rex.c`](../src/doomgeneric_rex.c) | Implements the 6 upstream `doomgeneric` hooks (`DG_Init`, `DG_DrawFrame`, `DG_SleepMs`, `DG_GetTicksMs`, `DG_GetKey`, `DG_SetWindowTitle`) at native `320×200` (`fb_scaling=1`), linking only `-lm -lz` (standard math and `zlib`, with no SDL/X11 graphics or audio libraries required). Auto-discovers installed IWADs when `-iwad` is omitted. |
-| [`rex/idrex.lua`](../rex/idrex.lua) | Optional Rex Lua module adding **`iDRex: Play…`** (`rex do idrex`) and **`iDRex: Graphics & Input Benchmark`** (`rex do idrex_bench`) to Rex's Command Palette, with a target-host `/bin/sh -c` launcher, `rex.ui.pick` WAD selector, and coupled live stats split panes. |
+| Area | Implementation |
+| --- | --- |
+| Game integration | [doomgeneric_rex.c](../src/doomgeneric_rex.c) implements the six platform hooks, handles command-line options, and starts optional audio. [rex_args.h](../src/rex_args.h) validates numbers for all three binaries. |
+| Data and saves | [rex_wad.c](../src/rex_wad.c) resolves games and ordered mods on the session host. [rex_saves.c](../src/rex_saves.c) selects slots by loaded content. |
+| Terminal | [rex_tty.c](../src/rex_tty.c) owns `/dev/tty`, raw mode, atomic frame ordering, telemetry isolation, and restoration. |
+| Video | [frame_pacer.h](../src/frame_pacer.h) keeps frame deadlines. [kitty_gfx.c](../src/kitty_gfx.c) skips duplicates, fits the image to a centered 4∶3 rectangle, and sends Kitty Graphics or ANSI half blocks. |
+| Input | [kitty_input.c](../src/kitty_input.c) tracks physical keys and translates them for movement, menus, and text entry. |
+| Status and diagnostics | [rex_status.c](../src/rex_status.c) reports OSC 7501 program status. [rex_gfx_bench.c](../src/rex_gfx_bench.c) exercises the same keyboard, graphics, and terminal code without game data. |
+| Audio | [rex_sound.c](../src/rex_sound.c) mixes sound effects on a separate thread. [rex_audio_srv.c](../src/rex_audio_srv.c) streams them over loopback to [CoreAudio](../src/idrex_audio.c) or the [embedded browser player](../web/player.html). |
+| Rex integration | [idrex.lua](../rex/idrex.lua) registers game, audio, benchmark, and telemetry actions. It discovers games on the session host and manages native audio on the client. |
 
-## Empirical Benchmarks (Rex 1.0.1 on macOS)
+## Historical Rex 1.0.1 benchmarks on macOS
+
+The following measurements predate the current frame scheduler and adaptive audio buffering.
 
 ### Synthetic 2-second burst (`rex_gfx_bench --burst 2`)
 Local Unix socket, `291×86` pane (`4074×2408` px), centered `4:3` placement `229×86@32,1`:
@@ -54,7 +57,9 @@ rex/
     ├── docs/           # Concise subsystem design docs
     ├── rex/            # Rex Lua Command Palette module
     ├── scripts/        # fetch_deps.sh (upstream sources & free IWADs)
-    ├── src/            # Rex terminal backend + benchmark harness
+    ├── src/            # Game, terminal backend, benchmark, and audio
+    ├── tests/          # C, PTY, loopback, Lua, browser, and install checks
+    ├── web/            # Browser player embedded in idrex
     ├── third_party/    # Fetched ozkl/doomgeneric (gitignored)
     └── wads/           # Fetched free IWADs (gitignored)
 ```

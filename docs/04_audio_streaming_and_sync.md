@@ -1,59 +1,54 @@
-# 04 — Audio Streaming and A/V Sync
+# 04 — Audio streaming and synchronization
 
-> **Status:** Merged into `main` (experimental, opt-in via `--audio` / `--audio-open`). All code references below point to files in this repo (e.g. [src/rex_sound.c](../src/rex_sound.c)).
+## Transport
 
-## 1. Why Audio Runs Out-of-Band
-
-Rex 1.0.1 has no PTY escape sequence for audio and no native audio block type. To keep `iDRex` working cleanly over local and remote Rex sessions without modifying Rex itself, audio rides **out-of-band** over `com.superlogical.tunnel` (Rex's `/api/data` WebSocket tunnel), alongside the Kitty graphics video stream.
+The optional effects mixer runs on the game host. Audio uses separate loopback sockets, so the terminal graphics stream carries no audio samples. With audio disabled the game starts neither the mixer nor the listeners.
 
 ```text
-+----------------------- Rex Server (local or jd-m2-14) -----------------------+
-| idrex --audio                                                                |
-|   |- Doom i_sound.h -> src/rex_sound.c (16-ch DMX mixer, 20 ms tick)         |
-|   |    22.05 kHz, stereo, S16LE PCM (441 frames = 1,764 B = 88.2 KB/s)       |
-|   `- src/rex_audio_srv.c (non-blocking loopback listeners)                   |
-|        |- 127.0.0.1:1994  HTTP + RFC 6455 WS  (AudioWorklet)     [Spike A]   |
-|        `- 127.0.0.1:1993  Raw TCP S16LE PCM                      [Spike B]   |
-+---------------------------------------+--------------------------------------+
-                                        | com.superlogical.tunnel (/api/data WS)
-                 +----------------------+----------------------+
-                 v                                             v
-   [Spike A: Browser tab]                        [Spike B: macOS idrex_audio]
-   rex open http://127.0.0.1:1994                rex forward new -L 1993:...
-   AudioWorklet + linear resample                AudioToolbox AudioQueue
-   (Mac Safari/Chrome + iOS Safari)              (70 ms jitter buf, no tab)
+Doom sound events → DMX decoder → 16-voice stereo mixer
+                                      │
+               ┌──────────────────────┴──────────────────────┐
+               ▼                                             ▼
+       Raw TCP on 127.0.0.1:1993                   HTTP + WS on 127.0.0.1:1994
+               │                                             │
+        Rex port forwarding                          rex open / browser
+               ▼                                             ▼
+      idrex_audio → CoreAudio                       PCM ring → AudioWorklet
 ```
 
-## 2. Shared Server-Side Producer
+[rex_sound.c](../src/rex_sound.c) reads DMX samples, excludes their leading and trailing padding, resamples to 22,050 Hz, and caches decoded effects. The mixer pans voices into a stereo accumulator and soft-clips loud mixes. Music callbacks remain inactive.
 
-Both playback paths share one server-side audio engine ([src/rex_sound.h](../src/rex_sound.h), [src/rex_sound.c](../src/rex_sound.c), [src/rex_audio_srv.h](../src/rex_audio_srv.h), [src/rex_audio_srv.c](../src/rex_audio_srv.c)):
+The producer sends one 20 ms chunk of 441 stereo frames every 20 ms. Each chunk is 1,764 bytes of interleaved signed 16-bit little-endian PCM. A monotonic clock limits scheduling drift and resets the schedule after long stalls. The mixer releases its voice lock before calling the network sink.
 
-- **No external audio libraries:** Replaces upstream `i_sound.o` directly (avoiding its unused `#include <SDL_mixer.h>` dependency on the SDL multimedia library) with zero edits to `third_party/doomgeneric`.
-- **DMX SFX decoding:** `decode_dmx_lump()` parses Doom format-`0x0003` lumps, strips the 16-byte DMX lead and trail padding (`data + 24`, `length - 32`), converts unsigned 8-bit mono (center `128`) to signed 16-bit PCM, and linearly resamples to 22,050 Hz (`REX_AUDIO_RATE`).
-- **16-channel stereo mixer:** `NUM_MIX_CHANNELS` (`16`) voices using Doom's `0..254` stereo separation range, scaled with slight headroom.
-- **Soft-clipping** (gentle compression instead of harsh flat-top distortion): Samples above ~75% full scale (`24576`) curve smoothly toward `32767` via `24576 + (excess * 8191) / (excess + 8191)`, preventing crackle during 6–8 voice firefights.
-- **Drift-free 20 ms pacing:** A `CLOCK_MONOTONIC` thread (`mixer_thread_main`) ticks every `20 ms` (`441` stereo frames = `1,764 B` = `88.2 KB/s`) and resyncs cleanly if suspended/stalled. Music callbacks are currently no-op stubs (spike targets low-latency SFX).
-- **Opt-in only:** Controlled by `--audio` (`rex_sound_set_enabled`). Default `idrex` starts zero background threads or sockets.
-- **Non-blocking delivery:** `rex_audio_srv_push_pcm()` ignores `SIGPIPE`, enables `TCP_NODELAY`, and writes via non-blocking `send()` (`write_nonblock_all`). A slow client drops a frame (`client_drops`) rather than stalling Doom. Partial WebSocket writes close the socket cleanly so framing stays valid.
-- **WebSocket framing:** Serves unmasked RFC 6455 binary frames (`0x82`, `0x7E`) using a minimal built-in SHA-1 (`sha1_digest`) for `Sec-WebSocket-Accept`, each prefixed by an 8-byte header (`uint32_t seq` + `uint32_t now_ms` from `rex_tty_now_ms()`).
+[rex_audio_srv.c](../src/rex_audio_srv.c) accepts up to eight connections per listener. Reads, writes, and accepts use nonblocking sockets. HTTP headers and body bytes resume at the last write offset. WebSocket audio starts only after the full upgrade response has been sent. Each binary message carries a 32-bit sequence number, a 32-bit monotonic server timestamp in milliseconds, and the PCM chunk. The native stream contains the raw PCM bytes alone.
 
-## 3. Client Paths: Spike A vs Spike B
+A slow client can miss a chunk when the socket accepts no bytes. A partial audio packet closes that connection to prevent framing errors. Shutdown stops and joins the mixer, clears the sink, and stops the listener thread. Setting `--audio-pcm-port 0` or `--audio-ws-port 0` disables that listener. `--audio-open` needs the WebSocket listener.
 
-| Dimension | Spike A — Browser (`rex open`) | Spike B — Native macOS (`rex forward`) |
-|---|---|---|
-| **Transport / port** | HTTP + WebSocket on `127.0.0.1:1994` (`REX_AUDIO_DEFAULT_WS_PORT`) | Raw TCP S16LE PCM on `127.0.0.1:1993` (`REX_AUDIO_DEFAULT_PCM_PORT`) |
-| **Player** | Self-contained HTML page (`GET /`) + **AudioWorklet** (`PcmRingProcessor` — a dedicated browser audio thread) with linear resampling to device rate | [src/idrex_audio.c](../src/idrex_audio.c) using macOS `AudioToolbox` `AudioQueueNewOutput` (3 × 20 ms buffers, 1 s ring buffer) |
-| **Default jitter buffer** | `70 ms` (live UI slider `40–160 ms`) | `70 ms` (`--buffer-ms 70`, configurable `20–500 ms`) |
-| **Current latency budget** | ~20 ms mix + ~5–20 ms WS/tunnel + 70 ms buf + ~10–15 ms browser out ≈ **105–125 ms** | ~20 ms mix + ~5–15 ms tunnel + 70 ms buf + ~20 ms AudioQueue ≈ **115 ms** |
-| **Setup ergonomics** | Zero client install; `idrex --audio-open` invokes `rex open`. Needs 1 tab + 1 click on **Start Audio** (browser autoplay policy). | Zero browser tab; requires `rex forward new -L 1993:127.0.0.1:1993` + `./idrex_audio`. |
-| **Platform support** | Mac Safari/Chrome + **iOS Safari** (`127.0.0.1` secure context; iOS may suspend backgrounded Safari audio). | **macOS only** (CoreAudio). |
-| **Quick baseline** | N/A | `ffplay -nodisp -f s16le -ar 22050 -ch_layout stereo -i tcp://127.0.0.1:1993` (FFmpeg 8 uses `-ch_layout stereo`, not `-ac 2`; higher/unpredictable buffering). |
+## Receivers
 
-> **CLI flags:** `--audio` (enable mixer + bind `1993`/`1994`), `--audio-pcm-port PORT` (`0` disables), `--audio-ws-port PORT` (`0` disables), `--audio-open` (implies `--audio` and spawns `rex open http://127.0.0.1:<ws_port>`).
+| Behavior | Native macOS | Browser |
+| --- | --- | --- |
+| Source | [idrex_audio.c](../src/idrex_audio.c) | [player.html](../web/player.html), embedded by the Makefile |
+| Output | CoreAudio with three 20 ms AudioQueue buffers | AudioWorklet with linear interpolation to the browser's sample rate |
+| Start | `idrex_audio --port 1993` | `idrex --audio-open`, then click **Start Audio** |
+| Manual buffer | `--buffer-ms N` from 20 to 500 ms | Disable automatic adjustment and select 40 to 160 ms |
+| Diagnostics | `--no-output` measures transport without opening an audio device. `--duration N` limits the run. | The player shows buffer depth, packet rate, jitter, gaps, underruns, and overruns. |
 
-## 4. Empirical Benchmarks & Recommendation
+Both receivers start in automatic mode at 60 ms. Every 50 arrival intervals, each receiver estimates the 95th percentile of absolute deviation from 20 ms. The target starts at 40 ms for low jitter and increases by 20 ms for each additional 10 ms of measured jitter, up to 160 ms. Underruns also increase the target. Four calm windows allow a reduction of 20 ms. See [audio_jitter.h](../src/audio_jitter.h) and the browser's `adapt` function.
 
-Measured over 5-second windows against live Freedoom E1M6 combat (4–8 active voices, `0` server-side drops).
+Playback waits for the target on startup and after an underrun. During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Excessive bursts discard old samples when the queue exceeds the target by 60 ms. The buffer target describes only the receiving queue. Mixing, tunnel traffic, and device scheduling add latency. Reducing video traffic with `--fps 25` can help on a congested link.
+
+## Recovery and lifetime
+
+The native client retries by default. `--connect-timeout N` limits how long it waits for the first complete packet of a new stream. The default is unlimited, or 15 seconds with `--exit-on-eof`. An established stream with no complete packet for five seconds is treated as disconnected. A partial packet and buffered audio from an old connection are discarded during recovery. `--exit-on-eof` stops the receiver after the established stream ends.
+
+The browser starts a five-second watchdog for complete packets and retries a disconnected socket up to six times, with delays from 250 ms to four seconds. A valid packet clears the retry count. Stop and page exit cancel pending timers, close the socket, and release the audio context. Safari may suspend playback when a tab moves into the background.
+
+The [Rex launcher](../rex/idrex.lua) prefers native audio on supported Mac clients with a receiver and a process launcher. It selects a per-game port and forwards remote sessions. A game-block watcher ties the receiver and forwarder to the game lifetime. The supervisor can restart a failed forwarder three times. Without a watcher it uses `--exit-on-eof`. Other clients use the browser player. If the host predates audio support, the launcher offers to remove all audio options and continue silently.
+
+## Historical measurements
+
+The original five-second Freedoom E1M6 runs used a fixed 70 ms target, four to eight active voices, and no server-side drops. These are baseline transport measurements. End-to-end audio latency with adaptive buffering still needs measurement on real devices.
 
 ### Local (`127.0.0.1`)
 
@@ -68,38 +63,3 @@ Measured over 5-second windows against live Freedoom E1M6 combat (4–8 active v
 |---|---:|---:|---:|---:|---:|
 | **A: HTTP + WS (`11994 -> 1994`)** | 86.9 KB/s (50.1 pkt/s) | 70 ms target | **4.29 / 11.96 / 23.17 ms** | 0 gaps | 100.0% |
 | **B: CoreAudio `idrex_audio` (`11993 -> 1993`)** | 86.0 KB/s | 80–100 ms (`--buffer-ms 70`) | **3.98 / 11.22 / 38.27 ms** | 0 ur / 0 ov | 100.0% |
-
-**Recommendation:** Keep **both** sinks on top of `rex_sound.c` (raw TCP adds only ~80 lines). Default interactive UX to **Spike A (`--audio-open`)** for zero-install Mac + iOS playback, and keep **Spike B (`idrex_audio`)** for macOS users who prefer no browser tab.
-
-## 5. Audio/Video Synchronization Design
-
-Because audio and video travel over separate streams on the same tunnel, two distinct effects pull them out of sync:
-
-1. **Static offset:** Video arrives in **~15–25 ms local / ~30–60 ms remote**, whereas current audio lands at **~105–125 ms**. Humans notice audio lagging video once the gap exceeds **~40–50 ms** (so gunshots feel slightly late today).
-2. **Quartz crystal clock drift:** The server's `CLOCK_MONOTONIC` clock and the client's DAC (audio hardware) clock naturally differ by **~20–100 ppm** (~1.2–6 ms/min). Without correction, the **jitter buffer** (a small holding queue that absorbs network arrival wobble) slowly fills until it drops frames (clicks/pops) or drains until it underruns (glitches).
-
-```text
-Server (CLOCK_MONOTONIC)                     Client (DAC clock)
-  mixer 10 ms ──► WS/TCP tunnel ──► jitter buf (~35 ms) ──► PLL (±0.5%) ──► speakers
-                                          ▲                      │
-                                          └── (buffered_ms - target_ms) ──┘
-```
-
-### Step 1 — Shrink Audio Latency (~55–65 ms total)
-- Cut mixer chunks and `AudioQueue` buffers from **`20 ms → 10 ms`** (saves ~20–30 ms across producer + playback queue).
-- Replace the fixed `70 ms` queue with an **adaptive `~35 ms` jitter buffer** that grows only when observed p95 jitter spikes and eases back down during calm periods.
-- Result: **~55–65 ms** end-to-end audio latency — within **~25 ms** of video, well inside the ~40–50 ms perception threshold.
-
-### Step 2 — Eliminate Clock Drift Without Clicks (PLL)
-- Run a **PLL** (phase-locked loop — a tiny feedback loop that keeps playback rate matched to arrival rate) driving a micro-resampler in both `PcmRingProcessor` and `idrex_audio`.
-- Nudge playback speed smoothly by up to **±0.5%** proportional to `(buffered_ms - target_ms)`.
-- ±0.5% is inaudible in game SFX yet provides 50× headroom over typical 20–100 ppm crystal drift, holding buffer depth steady indefinitely with zero dropped or duplicated samples.
-
-### Shared-SSH Bufferbloat Awareness
-Video frames and audio packets share the same SSH/WebSocket tunnel. If video saturates link bandwidth, **bufferbloat** (queued video bytes piling up in tunnel/OS buffers) stalls audio behind large image frames. Keep video below link capacity — e.g. `--fps 25` over WAN — so audio stays uncongested.
-
-### Why FPS Games Avoid Delaying Video
-Holding video back to match audio adds input-to-photon lag, which makes aiming and dodging feel sluggish. Keep video as fast as possible by default; only expose an optional `--video-delay-ms` flag for high-latency Bluetooth headphones where audio lags by 150–250 ms.
-
-### Future Lossy-WAN Path
-TCP/WebSocket head-of-line blocking hurts both latency and sync when packets drop over cellular or congested Wi-Fi. For lossy WANs, move audio to **WebRTC + Opus over UDP** (packet-loss tolerant, ~20–40 ms codec/transport latency). Measure true round-trip time via **client-side WebSocket RTT pings**, not terminal DSR probes (`\x1b[5n` is answered locally by `libghostty` on Rex Server, not by the remote client display).

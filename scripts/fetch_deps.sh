@@ -1,99 +1,102 @@
 #!/usr/bin/env bash
-# Fetch upstream doomgeneric and freely distributable Doom-engine IWADs
-# without vendoring them in git.
-#
-# Installed IWADs (all normalized to lowercase filenames in ./wads/):
-#   - doom1.wad      Doom Shareware v1.9 (id Software, Debian non-free mirror)
-#   - freedoom1.wad  Freedoom: Phase 1 (v0.13.0)
-#   - freedoom2.wad  Freedoom: Phase 2 (v0.13.0)
-#   - freedm.wad     FreeDM (v0.13.0)
-#   - hacx.wad       Hacx 1.2 (freeware total conversion)
-#
-# Commercial id Software IWADs (doom.wad, doom2.wad, tnt.wad, plutonia.wad)
-# cannot be downloaded automatically. Drop copies you own into
-# ~/.local/share/idrex/wads/ and they appear automatically in `iDRex: Play…`.
+# Fetch the tested engine revision and verify the extracted game data. Never
+# overwrite an existing checkout or a different copy of a bundled WAD.
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-doomgeneric_dir="${repo_root}/third_party/doomgeneric"
-wads_dir="${repo_root}/wads"
+engine=third_party/doomgeneric
+revision=e257a09527062bfb986b6e5e0780839b6cbd5b71
+stage=""
+trap 'if [ -n "$stage" ]; then rm -rf "$stage"; fi' EXIT
 
-freedoom_version="0.13.0"
-freedoom_url="https://github.com/freedoom/freedoom/releases/download/v${freedoom_version}/freedoom-${freedoom_version}.zip"
-freedm_url="https://github.com/freedoom/freedoom/releases/download/v${freedoom_version}/freedm-${freedoom_version}.zip"
-doom1_url="https://deb.debian.org/debian/pool/non-free/d/doom-wad-shareware/doom-wad-shareware_1.9.fixed.orig.tar.gz"
-hacx_url="https://drnostromo.com/hacx/files/hacx12.zip"
-
-mkdir -p "${repo_root}/third_party" "${wads_dir}"
-
-tmp_dir="$(mktemp -d)"
-trap 'rm -rf "${tmp_dir}"' EXIT
-
-extract_zip_wad() {
-    local zip_path="$1"
-    local match_lower="$2"
-    local out_path="$3"
-    local entry
-    entry="$(unzip -Z1 "${zip_path}" | grep -iE "(^|/)${match_lower}$" | head -n 1 || true)"
-    if [ -z "${entry}" ]; then
-        echo "[deps] WARNING: ${match_lower} not found in ${zip_path}" >&2
-        return 1
+fetch_engine() {
+    if [ ! -e "$engine" ] && [ ! -L "$engine" ]; then
+        echo "[deps] Fetching doomgeneric $revision"
+        mkdir -p third_party
+        stage=$(mktemp -d third_party/.fetch.XXXXXX)
+        git init -q "$stage/doomgeneric"
+        git -C "$stage/doomgeneric" remote add origin https://github.com/ozkl/doomgeneric.git
+        git -C "$stage/doomgeneric" fetch -q --depth 1 origin "$revision"
+        git -C "$stage/doomgeneric" checkout -q --detach "$revision"
+        mv "$stage/doomgeneric" "$engine"
+        rmdir "$stage"
+        stage=""
     fi
-    unzip -p "${zip_path}" "${entry}" > "${out_path}"
-    echo "[deps] Extracted ${out_path} (from ${entry})"
-}
 
-if [ -d "${doomgeneric_dir}/.git" ]; then
-    echo "[deps] doomgeneric already present at ${doomgeneric_dir}"
-else
-    echo "[deps] Cloning ozkl/doomgeneric (shallow)..."
-    git clone --depth 1 https://github.com/ozkl/doomgeneric.git "${doomgeneric_dir}"
-fi
-
-# 1. Freedoom: Phase 1 & Phase 2
-if [ ! -f "${wads_dir}/freedoom1.wad" ] || [ ! -f "${wads_dir}/freedoom2.wad" ]; then
-    echo "[deps] Downloading Freedoom v${freedoom_version}..."
-    curl -fSL "${freedoom_url}" -o "${tmp_dir}/freedoom.zip"
-    [ -f "${wads_dir}/freedoom1.wad" ] || extract_zip_wad "${tmp_dir}/freedoom.zip" "freedoom1.wad" "${wads_dir}/freedoom1.wad"
-    [ -f "${wads_dir}/freedoom2.wad" ] || extract_zip_wad "${tmp_dir}/freedoom.zip" "freedoom2.wad" "${wads_dir}/freedoom2.wad"
-else
-    echo "[deps] freedoom1.wad and freedoom2.wad already present"
-fi
-
-# 2. FreeDM
-if [ ! -f "${wads_dir}/freedm.wad" ]; then
-    echo "[deps] Downloading FreeDM v${freedoom_version}..."
-    curl -fSL "${freedm_url}" -o "${tmp_dir}/freedm.zip"
-    extract_zip_wad "${tmp_dir}/freedm.zip" "freedm.wad" "${wads_dir}/freedm.wad"
-else
-    echo "[deps] freedm.wad already present"
-fi
-
-# 3. Doom Shareware v1.9 (id Software)
-if [ ! -f "${wads_dir}/doom1.wad" ]; then
-    echo "[deps] Downloading Doom Shareware v1.9..."
-    curl -fSL "${doom1_url}" -o "${tmp_dir}/doom1.tar.gz"
-    mkdir -p "${tmp_dir}/doom1"
-    tar -xzf "${tmp_dir}/doom1.tar.gz" -C "${tmp_dir}/doom1"
-    doom1_src="$(find "${tmp_dir}/doom1" -type f -iname 'doom1.wad' | head -n 1 || true)"
-    if [ -z "${doom1_src}" ]; then
-        echo "[deps] ERROR: doom1.wad not found inside tarball" >&2
+    if [ ! -e "$engine/.git" ] || [ ! -f "$engine/doomgeneric/doomgeneric.c" ] ||
+       [ "$(git -C "$engine" rev-parse --verify HEAD)" != "$revision" ]; then
+        echo "[deps] Expected doomgeneric $revision at $engine." >&2
+        echo "[deps] Move your existing copy aside and rerun make to fetch the pinned version." >&2
         exit 1
     fi
-    cp "${doom1_src}" "${wads_dir}/doom1.wad"
-    echo "[deps] Extracted ${wads_dir}/doom1.wad"
-else
-    echo "[deps] doom1.wad already present"
-fi
+}
 
-# 4. Hacx 1.2 (freeware)
-if [ ! -f "${wads_dir}/hacx.wad" ]; then
-    echo "[deps] Downloading Hacx 1.2..."
-    curl -fSL "${hacx_url}" -o "${tmp_dir}/hacx12.zip"
-    extract_zip_wad "${tmp_dir}/hacx12.zip" "hacx.wad" "${wads_dir}/hacx.wad"
-else
-    echo "[deps] hacx.wad already present"
-fi
+verify_wad() {
+    local file="$1" expected="$2" result
+    if command -v sha256sum >/dev/null 2>&1; then
+        result=$(sha256sum < "$file")
+    else
+        result=$(shasum -a 256 < "$file")
+    fi
+    if [ "${result%% *}" != "$expected" ]; then
+        echo "[deps] SHA-256 mismatch for $file. Check scripts/wads.sha256 or move the file aside to retry." >&2
+        exit 1
+    fi
+}
 
-echo "[deps] Ready. Installed WADs:"
-ls -lh "${wads_dir}"/*.wad
+# Select one member case-insensitively and stream it to the staging directory.
+extract_wad() {
+    local wad="$1" archive url entry
+    local release=https://github.com/freedoom/freedoom/releases/download/v0.13.0
+    case "$wad" in
+        freedoom1.wad|freedoom2.wad) url="$release/freedoom-0.13.0.zip" ;;
+        freedm.wad) url="$release/freedm-0.13.0.zip" ;;
+        doom1.wad) url=https://deb.debian.org/debian/pool/non-free/d/doom-wad-shareware/doom-wad-shareware_1.9.fixed.orig.tar.gz ;;
+        hacx.wad) url=https://drnostromo.com/hacx/files/hacx12.zip ;;
+        *) echo "[deps] Unknown bundled file $wad" >&2; exit 1 ;;
+    esac
+    archive="$stage/${url##*/}"
+    if [ ! -f "$archive" ]; then
+        echo "[deps] Downloading ${url##*/}"
+        curl -fsSL --retry 3 "$url" -o "$archive"
+    fi
+    case "$archive" in
+        *.zip) unzip -Z1 "$archive" ;;
+        *.tar.gz) tar -tzf "$archive" ;;
+    esac > "$stage/members"
+    entry=$(awk -F/ -v name="$wad" 'tolower($NF) == name { print; exit }' "$stage/members")
+    if [ -z "$entry" ]; then
+        echo "[deps] Could not find $wad in $archive" >&2
+        exit 1
+    fi
+    case "$archive" in
+        *.zip) unzip -p "$archive" "$entry" ;;
+        *.tar.gz) tar -xOzf "$archive" "$entry" ;;
+    esac > "$stage/$wad"
+}
+
+fetch_wads() {
+    local checksum wad
+    mkdir -p wads
+    stage=$(mktemp -d wads/.fetch.XXXXXX)
+    while read -r checksum wad; do
+        if [ "$1" = "--freedoom-only" ] && [[ "$wad" != freedoom[12].wad ]]; then continue; fi
+        if [ -f "wads/$wad" ]; then
+            verify_wad "wads/$wad" "$checksum"
+        elif [ -e "wads/$wad" ] || [ -L "wads/$wad" ]; then
+            echo "[deps] Cannot install over wads/$wad" >&2
+            exit 1
+        else
+            extract_wad "$wad"
+            verify_wad "$stage/$wad" "$checksum"
+            mv "$stage/$wad" "wads/$wad"
+        fi
+    done < scripts/wads.sha256
+}
+
+case "${1:-}" in
+    --engine-only) fetch_engine ;;
+    --wads-only|--freedoom-only) fetch_wads "$1" ;;
+    "") fetch_engine; fetch_wads --wads-only ;;
+    *) echo "usage: $0 [--engine-only|--wads-only|--freedoom-only]" >&2; exit 2 ;;
+esac

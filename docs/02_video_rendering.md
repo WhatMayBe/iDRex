@@ -29,12 +29,12 @@ base64 encode (no line wrap, '=' padded)       │
                       ▼
        \x1b[?2026h ... \x1b[?2026l  (DEC 2026 atomic swap)
                       ▼
-                 /dev/tty
+       one pending frame → /dev/tty
 ```
 
-## 2. Zero Per-Frame Allocation
+## 2. Reusable buffers
 
-`kitty_gfx_create()` in [`../src/kitty_gfx.c`](../src/kitty_gfx.c) pre-allocates every scratch buffer up front so steady-state frames perform zero `malloc` calls:
+`kitty_gfx_create()` in [`../src/kitty_gfx.c`](../src/kitty_gfx.c) preallocates the renderer's scratch buffers. The terminal also retains a separate buffer for the single frame currently being delivered.
 
 | Buffer | Capacity | Purpose |
 |---|---|---|
@@ -87,14 +87,16 @@ Classic Doom's `320×200` framebuffer was designed for a `4:3` CRT (non-square `
 
 `rex_tty_consume_resize()` catches `SIGWINCH` and passes `force_redraw=1` so the frame immediately re-centers and re-scales when the pane changes size.
 
-## 6. Deduplication & Backpressure Dropping
+## 6. Frame deadlines and backpressure
 
-Two cheap guards in `kitty_gfx_draw_frame()` prevent wasted CPU and PTY lag:
+[frame_pacer.h](../src/frame_pacer.h) tracks deadlines in milliseconds multiplied by the FPS setting. Each interval advances by exactly 1,000 of those units. Anchoring to the previous deadline avoids making each late tick the new starting point. After a long pause it starts a new schedule without issuing a burst of overdue frames.
 
-1. **FNV-1a static frame deduplication:** After packing `rgb24_buf`, a 64-bit FNV-1a hash is compared against `prev_hash`. Unchanged frames (menus, paused screens, static title screens) increment `skipped` and return `0` without running `zlib`, base64, or PTY writes.
-2. **Pre-frame backpressure dropping:** Before encoding, `rex_tty_can_write()` runs a zero-timeout `select(2)` check on `/dev/tty` (`select`, not `poll`, because macOS/XNU returns `POLLNVAL` on `/dev/tty`). If the PTY cannot accept data immediately, the frame is counted as `dropped` and skipped rather than stalling or queueing stale latency.
+Doom can draw the previous tick immediately before drawing a new one. The game allows 10 ms of phase tolerance at up to 35 fps and commits a deadline only when the renderer accepts a frame. The benchmark uses the same clock with no game-tick adjustment.
 
-`prev_hash` is updated only when a frame is actually transmitted (`rc > 0`), so a dropped frame is retried on the next tick.
+1. The renderer packs RGB24 and compares the FNV-1a hash against the last accepted frame. Duplicates increment `skipped`. A pending resize bypasses this check.
+2. If another frame is in flight or the terminal cannot accept bytes, the draw increments `dropped`. A dropped resize retains the clear-and-redraw request.
+3. A successful submission copies the whole encoded frame to [rex_tty.c](../src/rex_tty.c). The writer preserves the offset of a partial write, resumes on subsequent polls and existing engine sleeps, and serializes control messages behind it.
+4. Only the final byte of the frame advances `sent` and the byte counters. Terminal delivery time includes any pauses caused by a full PTY.
 
 ## 7. `--halfblock` Fallback Mode
 
@@ -114,7 +116,7 @@ Passing `--halfblock` switches to pure ANSI text rendering for terminals without
 | `sent` / `skipped` / `dropped` | Frames transmitted, FNV-1a skipped, or backpressure-dropped this interval |
 | `payload_bytes` / `wire_bytes` | Post-`zlib` (or raw) payload bytes and final escaped PTY bytes |
 | `encode_us` | Monotonic (`CLOCK_MONOTONIC`) time for pack + hash + `zlib` + base64/ANSI |
-| `write_us` | Time spent inside `rex_tty_write_all()` writing to `/dev/tty` |
+| `write_us` | Elapsed time from submission until the final byte reaches `/dev/tty` |
 | `max_frame_us` | Worst single-frame total (`encode_us + write_us`) in the interval |
 
 When `stderr` is redirected (`rex_tty_log_enabled()`), both [`../src/rex_gfx_bench.c`](../src/rex_gfx_bench.c) and [`../src/doomgeneric_rex.c`](../src/doomgeneric_rex.c) emit one line per second:
@@ -126,7 +128,7 @@ When `stderr` is redirected (`rex_tty_log_enabled()`), both [`../src/rex_gfx_ben
 
 At exit, `rex_gfx_bench` also prints `[bench] SUMMARY ...` with `avg_fps`, `avg_payload`, `avg_wire`, `throughput` (MB/s), `avg_enc`, `avg_wr`, and `max`.
 
-## 9. Rex 1.0.1 Benchmarks
+## 9. Historical Rex 1.0.1 benchmarks
 
 Measured on Rex 1.0.1 (macOS) as documented in [`../README.md`](../README.md).
 

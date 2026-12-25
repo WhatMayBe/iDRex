@@ -23,14 +23,14 @@ typedef struct {
  *
  * Returns 0 on success, -1 on failure.
  */
-int rex_tty_init(void);
+int rex_tty_init(int enable_status);
 
 /*
  * Idempotently restore the terminal: delete Kitty image slot 1, mark OSC 7501
- * done, pop Kitty Keyboard mode, show cursor, leave alternate screen, restore
+ * done if enabled, pop Kitty Keyboard mode, show cursor, leave alternate screen, restore
  * original termios, and close the dedicated TTY fd.
  *
- * Safe to call multiple times (atexit + signal handlers).
+ * Safe to call multiple times. Signal handlers use a separate minimal path.
  */
 void rex_tty_shutdown(void);
 

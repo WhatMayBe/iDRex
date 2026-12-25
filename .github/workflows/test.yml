@@ -1,0 +1,33 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lua5.4 zlib1g-dev unzip
+      - name: Install macOS test tools
+        if: runner.os == 'macOS'
+        run: command -v lua || brew install lua
+      - name: Prepare gameplay fixtures
+        run: |
+          node --version
+          lua -v
+          ./scripts/fetch_deps.sh --freedoom-only
+      - name: Build and run the regression suite
+        run: make -j4 test

@@ -1,124 +1,64 @@
-# 01 — TTY & Runtime Architecture
+# 01 — Terminal and runtime
 
-`idrex` is a standalone C binary that runs Doom inside any Rex terminal pane. It links against **no** Rex libraries, GUI toolkits, or audio frameworks — everything flows over standard POSIX terminal byte streams.
+## Terminal lifecycle
 
-## 1. The Two-Pipe PTY Mental Model
+The six [doomgeneric hooks](../src/doomgeneric_rex.c) run in the game process on the session host. The game reads and writes a dedicated `/dev/tty` descriptor. A terminal with Kitty Graphics and Kitty Keyboard support can run the binary directly. Rex adds the launcher, session persistence, and optional audio forwarding.
 
-From Doom's perspective, Rex is not a window system with a GPU or keyboard API. It is a pseudoterminal (PTY) exposing two byte streams:
+[rex_tty.c](../src/rex_tty.c) opens the terminal with `O_RDWR | O_NOCTTY | O_CLOEXEC` and isolates ordinary stdio before emitting graphics.
 
-```text
-+------------------+     escape sequences / frames     +-------------------+
-|      idrex       | --------------------------------> |    Rex Terminal   |
-|  (doomgeneric +  |         (write to /dev/tty)       |  (Kitty graphics  |
-|   iDRex glue)    | <-------------------------------- |   + keyboard UI)  |
-+------------------+     Kitty key events / bytes      +-------------------+
-                             (read from /dev/tty)
-```
+| Initial stderr | Where diagnostics go |
+| --- | --- |
+| Redirected to a file or pipe | Both stdout and stderr use that destination. When the launcher sets `IDREX_LOG_FILE`, the PID-specific telemetry path points to it. |
+| Interactive terminal | Both streams go to `/tmp/idrex_telemetry_<pid>.log`. If opening the log fails, stdout goes to `/dev/null` and diagnostic counters are disabled. |
 
-No IPC sockets, shared memory, or Rex SDK calls are used. Frames, title updates, and status metadata go out as terminal escape sequences; keypresses arrive as bytes.
+The game saves the original terminal settings, disables canonical input, echo, signal generation, flow control, and carriage-return translation, and sets `VMIN` and `VTIME` to zero. Nonblocking reads let the game poll input on each tick. Raw mode makes the game responsible for Ctrl+C and Ctrl+Q.
 
-## 2. Dedicated `/dev/tty` Stream Isolation
+| Stage | Sequences or operation |
+| --- | --- |
+| Enter | `CSI ? 1049 h` switches to the alternate screen, `CSI ? 25 l` hides the cursor, `CSI > 11 u` enables Kitty Keyboard, and `CSI ? u` requests the active flags. The terminal is cleared and the cursor returns home. |
+| Resize | `SIGWINCH` sets a flag. At the next draw, `TIOCGWINSZ` refreshes character and pixel dimensions. A forced redraw stays pending through backpressure. |
+| Normal exit | Allow up to 100 ms for pending output, cancel any incomplete command, close synchronized output if necessary, mark program status done when enabled, delete image 1, pop the keyboard flags, and restore the cursor, screen, and terminal settings. |
+| Signal exit | `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` use a separate best-effort handler with no allocation or drain loop. It restores terminal settings, removes the telemetry link or log, restores the signal default, and raises it again. |
 
-In [`src/rex_tty.c`](../src/rex_tty.c), `rex_tty_init()` opens `/dev/tty` directly (`O_RDWR | O_NOCTTY`) rather than writing frames to `STDOUT_FILENO`. This keeps graphics and input completely separate from Doom's own `printf()`/`puts()` output and `idrex` diagnostics.
+Terminal setup registers an idempotent exit handler. Fatal engine diagnostics are saved before upstream cleanup and printed on the normal screen. The build redirects only the upstream error function definition and the save-directory call site, leaving the checked-out engine untouched.
 
-`STDOUT_FILENO` is redirected based on whether `stderr` is attached to the live pane:
+## Drawing and backpressure
 
-| Condition | `STDOUT_FILENO` target | `rex_tty_log_enabled()` | Why |
-| --- | --- | --- | --- |
-| `!isatty(STDERR_FILENO)` (e.g., `2> doom.log`) | `dup2(STDERR_FILENO, STDOUT_FILENO)` (line-buffered) | `1` | Doom startup output and FPS logs land cleanly in the log file. |
-| `isatty(STDERR_FILENO)` (interactive pane) | `/dev/null` | `0` | Stray prints can never interleave with or corrupt Kitty APC image chunks. |
+On macOS the PTY readiness check uses `select` because `poll` on `/dev/tty` returned `POLLNVAL` in the original Rex tests. Socket clients can use `poll` normally.
 
-## 3. Raw Non-Blocking `termios`
-
-After saving the shell's original settings with `tcgetattr()`, `rex_tty_init()` switches `g_tty_fd` into raw mode and applies `O_NONBLOCK` via `fcntl(F_SETFL)`.
-
-| Flag / Setting | Change | Plain-English Purpose |
-| --- | --- | --- |
-| `ICANON` | off | Deliver every keypress immediately instead of buffering until Enter. |
-| `ECHO` | off | Do not echo typed characters over rendered game frames. |
-| `ISIG` | off | Stop terminal from turning `Ctrl+C`/`Ctrl+Q` into signals so Doom sees Ctrl (exit is handled in the input parser). |
-| `IEXTEN` | off | Disable implementation-defined input preprocessing. |
-| `IXON` | off | Disable `Ctrl+S` / `Ctrl+Q` software flow control. |
-| `ICRNL` | off | Preserve CR (`13`) vs. LF (`10`) as distinct keys. |
-| `BRKINT`, `INPCK`, `ISTRIP` | off | Disable break-interrupt signals, parity checks, and 8th-bit stripping. |
-| `VMIN = 0`, `VTIME = 0` | set | Make `read()` return immediately when no input bytes are queued. |
-| `O_NONBLOCK` | on | Ensure reads and pre-frame writes never stall the game loop. |
-
-## 4. Screen Lifecycle, Keyboard Protocol & Cleanup
-
-On startup, `rex_tty_init()` emits `k_enter_seq` to enter "game mode", and registers `rex_tty_shutdown()` with `atexit()` plus fatal signal handlers (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`).
-
-| Phase | Sequence | Effect |
-| --- | --- | --- |
-| Enter | `CSI ? 1049 h` (`\x1b[?1049h`) | Switch to alternate screen buffer (preserves shell scrollback). |
-| Enter | `CSI ? 25 l` (`\x1b[?25l`) | Hide text cursor. |
-| Enter | `CSI > 11 u` (`\x1b[>11u`) | Push Kitty Keyboard mode: bits `1` (disambiguate), `2` (press/repeat/release), and `8` (report all keys as escape codes so plain WASD and standalone modifiers emit release events). |
-| Enter | `CSI 2 J` + `CSI H` | Clear screen and home cursor. |
-| Exit | `APC G a=d,d=i,i=1,q=2 ST` | Delete Kitty image slot `i=1` quietly. |
-| Exit | `OSC 7501;state=done:app=idrex ST` (`\x1b]7501;...\x1b\\`) | Reset Rex tab/session status to `done`. |
-| Exit | `CSI < u` (`\x1b[<u`) | Pop Kitty Keyboard mode back to shell default. |
-| Exit | `CSI ? 25 h` / `CSI ? 1049 l` | Show cursor and leave alternate screen. |
-
-`rex_tty_shutdown()` is guarded by `g_shutting_down` (`volatile sig_atomic_t`), so calling it from both a signal handler and `atexit()` is idempotent. After emitting `k_exit_seq` (best-effort), it restores `g_orig_termios` via `tcsetattr(..., TCSANOW, ...)` and closes `g_tty_fd`. Signal handlers then restore `SIG_DFL` and re-`raise(sig)`.
-
-## 5. macOS/XNU `poll(2)` Quirk (`POLLNVAL`)
-
-On macOS/XNU, calling `poll(2)` on a `/dev/tty` descriptor returns `POLLNVAL` (`0x20`) instead of `POLLOUT`, which would make readiness checks fail and drop every frame.
-
-To avoid that, `wait_writable()` in [`src/rex_tty.c`](../src/rex_tty.c) uses `select(2)` (checking `fd < FD_SETSIZE`):
-
-- **`rex_tty_can_write()`** calls `wait_writable(g_tty_fd, 0)` before starting a frame; if the PTY buffer is full, the caller drops the frame rather than building latency.
-- **`rex_tty_write_all()`** loops until all `len` bytes are written, retrying on `EINTR` or `EAGAIN`/`EWOULDBLOCK` via `wait_writable(g_tty_fd, 50)`. Once a Kitty APC frame begins, it must finish completely or the terminal parser stalls waiting for `ST` (`\x1b\\`).
-
-## 6. `SIGWINCH` Resize Handling
-
-A `SIGWINCH` handler sets `volatile sig_atomic_t g_resized = 1` (async-signal-safe). On each frame, `DG_DrawFrame()` calls `rex_tty_consume_resize(&sz)`:
-
-- When `g_resized` is set, it clears the flag, invokes `ioctl(g_tty_fd, TIOCGWINSZ, &ws)` to refresh `cols`, `rows`, `xpixel`, and `ypixel`, and returns `1` so the renderer forces a redraw.
-- Rex populates `xpixel` and `ypixel` at startup, allowing exact aspect-ratio sizing without guessing character cell proportions.
-
-## 7. The 6-Function `doomgeneric` Seam
-
-[`src/doomgeneric_rex.c`](../src/doomgeneric_rex.c) isolates all platform integration behind the six hooks required by `doomgeneric` (`DOOMGENERIC_RESX=320`, `DOOMGENERIC_RESY=200`):
+The output buffer holds a single frame plus up to 1 KiB of control messages. A write that reaches `EAGAIN` preserves its byte offset. New frames wait for a future draw opportunity, and status updates follow the pending frame. The game and input loop never wait for a blocked writer. [Video rendering](02_video_rendering.md) explains pacing, duplicate detection, and timing counters.
 
 | Hook | Responsibility |
 | --- | --- |
-| `DG_Init()` | Calls `rex_tty_init()`, creates `kitty_gfx_renderer_t`, initializes `kitty_input` and `rex_status`, records start time (`CLOCK_MONOTONIC`), emits initial status and optional init log. |
-| `DG_DrawFrame()` | Polls input, consumes `SIGWINCH` resize (forcing redraw), enforces optional `--fps` cap (default `35`), draws `DG_ScreenBuffer`, logs per-second wire/encode/write stats if logging is enabled, and updates OSC 7501 status. |
-| `DG_SleepMs(ms)` | Sleeps via `usleep(ms * 1000)`. |
-| `DG_GetTicksMs()` | Returns elapsed milliseconds since `DG_Init()` via `rex_tty_now_ms()`. |
-| `DG_GetKey(pressed, key)` | Polls `/dev/tty` via `kitty_input_poll()` and pops queued Doom key events via `kitty_input_pop()`. |
-| `DG_SetWindowTitle(title)` | Writes OSC 2 (`\x1b]2;iDRex — <title>\x07` or `iDRex`) to `/dev/tty`. |
+| `DG_Init` | Enter terminal mode, create the renderer, and initialize input, status, and the monotonic clock. |
+| `DG_DrawFrame` | Poll input, handle resizing, check the frame deadline, render, and publish timing, title, and status information. |
+| `DG_SleepMs` | Use the engine's existing sleep budget to drain pending bytes, then sleep for the remainder. |
+| `DG_GetTicksMs` | Return milliseconds since initialization. |
+| `DG_GetKey` | Poll input and translate the next queued key using the current gameplay or text-entry state. |
+| `DG_SetWindowTitle` | Store the game title. The next draw publishes the initialized state. |
 
-Runtime flags (`--fps N`, `--no-zlib`, `--halfblock`, `--no-status`, `--rex-help`) are stripped in `main()` before forwarding the remaining arguments to `doomgeneric_Create()`.
+## Games and saves
 
-## 8. Zero-Flag IWAD Auto-Discovery
+[rex_wad.c](../src/rex_wad.c) handles `--list-wads`, bare filenames, and automatic base selection. A path supplied explicitly takes precedence. Search starts with `./wads` and `./pwads`, then `IDREX_WAD_DIR` and `DOOMWADDIR`. Each of the following roots contributes `wads` and `pwads` in that order.
 
-If `-iwad` is not passed on the command line, `find_default_iwad()` searches these directories in order, stopping at the first directory containing at least one `.wad` file (case-insensitive):
+1. `$XDG_DATA_HOME/idrex` when the environment variable is absolute
+2. `$HOME/.local/share/idrex`
+3. `$HOME/Library/Application Support/idrex`
+4. `/opt/homebrew/share/idrex`
+5. `/usr/local/share/idrex`
 
-1. `./wads`
-2. `$IDREX_WAD_DIR`
-3. `$DOOMWADDIR`
-4. `$XDG_DATA_HOME/idrex/wads` (falls back to `$HOME/.local/share/idrex/wads`)
-5. `$HOME/Library/Application Support/idrex/wads`
-6. `/opt/homebrew/share/idrex/wads`
-7. `/usr/local/share/idrex/wads`
+Directory aliases are deduplicated. The header identifies each WAD as a base game (`IWAD`) or a mod (`PWAD`). Without mods, automatic selection prefers the first directory containing a base game. A mod with `ExMy` or `MAPxx` markers can select a compatible game in another directory. Automatic mod selection excludes `doom1.wad` shareware. An explicit `-iwad` overrides the heuristic. A PWAD supplied with `-iwad` joins the ordered mod list. Missing mods abort startup.
 
-Within the matching directory, `find_wad_in_dir()` ranks candidates by this preference order (any other `.wad` ranks last):
+[rex_saves.c](../src/rex_saves.c) computes a content identifier from the length and bytes of each loaded WAD in engine order. It uses the engine's existing SHA-1 implementation for identification. The default path is `$XDG_DATA_HOME/idrex/saves/<id>/`, `$HOME/.local/share/idrex/saves/<id>/`, or `./.savegame/<id>/` when neither home is available. An explicit `--save-dir PATH` bypasses grouping for both read and write access. Legacy slots are never copied automatically.
 
-`doom.wad`, `doomu.wad`, `doom2.wad`, `freedoom1.wad`, `freedoom2.wad`, `doom1.wad`, `tnt.wad`, `plutonia.wad`, `chex.wad`, `hacx.wad`.
+## Build and installation
 
-## 9. Minimal-Dependency Build & Install Layout
+The [Makefile](../Makefile) orders engine checkout before compilation and tracks headers for both first-party and upstream objects. `make engine` checks the pinned revision. `make bundled-wads` stages missing downloads and verifies the extracted contents against [the manifest](../scripts/wads.sha256). `make deps` performs both tasks.
 
-[`Makefile`](../Makefile) builds both `rex_gfx_bench` and `idrex` with `clang -O2`, `-D_DEFAULT_SOURCE` (for POSIX APIs under Linux glibc), and only `-lm -lz`. `make deps` runs [`scripts/fetch_deps.sh`](../scripts/fetch_deps.sh) to shallow-clone `ozkl/doomgeneric` and download Freedoom Phase 1 (`v0.13.0`, `freedoom1.wad`) into `third_party/` and `wads/`.
+| Default destination | Files |
+| --- | --- |
+| `$(PREFIX)/bin` | `idrex`, `rex_gfx_bench`, and on macOS `idrex_audio` |
+| `$(PREFIX)/share/idrex/wads` | Only the five entries in the bundled WAD manifest |
+| `$(REX_CONFIG_DIR)/idrex.lua` | The standalone launcher |
 
-With default `PREFIX=$(HOME)/.local` and `REX_CONFIG_DIR=$(HOME)/.config/rex`:
-
-| Target | Path | Contents |
-| --- | --- | --- |
-| `make install` | `$(PREFIX)/bin/` | `idrex`, `rex_gfx_bench` (`0755`) |
-| `make install` | `$(PREFIX)/share/idrex/wads/` | `wads/*.wad` (`0644`) |
-| `make install` | `$(REX_CONFIG_DIR)/idrex.lua` | Rex Command Palette action (`0644`) |
-| `make uninstall` | Removes all three | Deletes binaries, `idrex.lua`, `wads/`, and empty `share/idrex/` |
-
-Enable the Rex action once with `echo 'require("idrex")' >> ~/.config/rex/init.lua` and `rex config reload`.
+`PREFIX` defaults to `$HOME/.local` and `REX_CONFIG_DIR` to `$HOME/.config/rex`. Uninstall removes the installed binaries, launcher, and bundled names. It only removes empty directories. See [setup and testing](../README.md) for commands.

@@ -4,60 +4,46 @@
 -- Then run:
 --   rex config reload
 
-local friendly_titles = {
-  ["doom.wad"]      = "Ultimate Doom",
-  ["doomu.wad"]     = "Ultimate Doom",
-  ["doom1.wad"]     = "Doom Shareware",
-  ["doom2.wad"]     = "Doom II",
-  ["freedoom1.wad"] = "Freedoom: Phase 1",
-  ["freedoom2.wad"] = "Freedoom: Phase 2",
-  ["freedm.wad"]    = "FreeDM",
-  ["tnt.wad"]       = "Final Doom: TNT",
-  ["plutonia.wad"]  = "Final Doom: Plutonia",
-  ["chex.wad"]      = "Chex Quest",
-  ["hacx.wad"]      = "Hacx",
+-- Display order and titles also identify known games on older hosts that
+-- can list files but cannot ask idrex to inspect the WAD headers.
+local games = {
+  ["doom.wad"]      = { order = 1, title = "Ultimate Doom" },
+  ["doomu.wad"]     = { order = 2, title = "Ultimate Doom" },
+  ["doom1.wad"]     = { order = 3, title = "Doom Shareware", shareware = true },
+  ["doom2.wad"]     = { order = 4, title = "Doom II" },
+  ["tnt.wad"]       = { order = 5, title = "Final Doom: TNT" },
+  ["plutonia.wad"]  = { order = 6, title = "Final Doom: Plutonia" },
+  ["freedoom1.wad"] = { order = 7, title = "Freedoom: Phase 1" },
+  ["freedoom2.wad"] = { order = 8, title = "Freedoom: Phase 2" },
+  ["freedm.wad"]    = { order = 9, title = "FreeDM" },
+  ["chex.wad"]      = { order = 10, title = "Chex Quest" },
+  ["hacx.wad"]      = { order = 11, title = "Hacx" },
 }
 
-local title_order = {
-  ["doom.wad"]      = 1,
-  ["doomu.wad"]     = 2,
-  ["doom1.wad"]     = 3,
-  ["doom2.wad"]     = 4,
-  ["tnt.wad"]       = 5,
-  ["plutonia.wad"]  = 6,
-  ["freedoom1.wad"] = 7,
-  ["freedoom2.wad"] = 8,
-  ["freedm.wad"]    = 9,
-  ["chex.wad"]      = 10,
-  ["hacx.wad"]      = 11,
-}
-
-local known_iwads = {
-  ["doom.wad"]      = true,
-  ["doomu.wad"]     = true,
-  ["doom1.wad"]     = true,
-  ["doom2.wad"]     = true,
-  ["tnt.wad"]       = true,
-  ["plutonia.wad"]  = true,
-  ["freedoom1.wad"] = true,
-  ["freedoom2.wad"] = true,
-  ["freedm.wad"]    = true,
-  ["chex.wad"]      = true,
-  ["hacx.wad"]      = true,
-}
-
-local shareware_iwads = {
-  ["doom1.wad"] = true,
-}
+local function add_wad(wads, seen, path, kind)
+  if seen[path] then return end
+  local dir, filename = path:match("^(.*)/([^/]+)$")
+  if not filename or not filename:lower():match("%.wad$") then return end
+  seen[path] = true
+  local game = games[filename:lower()]
+  local is_pwad = kind == "PWAD"
+  if not kind then
+    is_pwad = not game or dir:lower():match("/pwads$") ~= nil
+  end
+  table.insert(wads, {
+    id = path, filename = filename, subtitle = dir, is_pwad = is_pwad,
+    title = game and game.title or filename,
+    order = game and game.order or 100,
+    shareware = game and game.shareware,
+  })
+end
 
 local function sort_wads(wads)
   table.sort(wads, function(a, b)
     local ap = a.is_pwad and 1 or 0
     local bp = b.is_pwad and 1 or 0
     if ap ~= bp then return ap < bp end
-    local ra = title_order[a.filename:lower()] or 100
-    local rb = title_order[b.filename:lower()] or 100
-    if ra ~= rb then return ra < rb end
+    if a.order ~= b.order then return a.order < b.order end
     if a.title ~= b.title then return a.title < b.title end
     return a.id < b.id
   end)
@@ -90,74 +76,27 @@ local function discover_wads_via_list_dir(ctx)
     return {}
   end
 
-  local dirs = {
-    { path = "~/.local/share/idrex/wads",                 is_pwad_dir = false },
-    { path = "~/.local/share/idrex/pwads",                is_pwad_dir = true  },
-    { path = "~/Library/Application Support/idrex/wads",  is_pwad_dir = false },
-    { path = "~/Library/Application Support/idrex/pwads", is_pwad_dir = true  },
-    { path = "/opt/homebrew/share/idrex/wads",            is_pwad_dir = false },
-    { path = "/opt/homebrew/share/idrex/pwads",           is_pwad_dir = true  },
-    { path = "/usr/local/share/idrex/wads",               is_pwad_dir = false },
-    { path = "/usr/local/share/idrex/pwads",              is_pwad_dir = true  },
-  }
-
-  local seen = {}
-  local wads = {}
-  for _, spec in ipairs(dirs) do
-    local ok, res = pcall(rex.block.call, "com.superlogical.terminal", "list_dir", {
-      block_id = bid,
-      path     = spec.path,
-      files    = true,
-    })
-    if ok and res and res.status == "ok" and res.path then
-      for _, e in ipairs(res.entries or {}) do
-        if e.file and e.name and e.name:lower():match("%.wad$") then
-          local full = res.path .. "/" .. e.name
-          if not seen[full] then
-            seen[full] = true
-            local lower = e.name:lower()
-            local is_pwad = spec.is_pwad_dir or (not known_iwads[lower])
-            table.insert(wads, {
-              id       = full,
-              filename = e.name,
-              title    = friendly_titles[lower] or e.name,
-              subtitle = res.path,
-              is_pwad  = is_pwad,
-            })
+  local seen, wads = {}, {}
+  for _, root in ipairs({
+    "~/.local/share/idrex", "~/Library/Application Support/idrex",
+    "/opt/homebrew/share/idrex", "/usr/local/share/idrex",
+  }) do
+    for _, subdir in ipairs({ "/wads", "/pwads" }) do
+      local ok, res = pcall(rex.block.call, "com.superlogical.terminal", "list_dir", {
+        block_id = bid, path = root .. subdir, files = true,
+      })
+      if ok and res and res.status == "ok" and res.path then
+        for _, entry in ipairs(res.entries or {}) do
+          if entry.file and entry.name then
+            add_wad(wads, seen, res.path .. "/" .. entry.name)
           end
         end
       end
     end
   end
-
   sort_wads(wads)
   return wads
 end
-
-local probe_script = [[
-bin_name="$1"
-for p in "$HOME/.local/bin/$bin_name" "/opt/homebrew/bin/$bin_name" "/usr/local/bin/$bin_name"; do
-  if [ -x "$p" ]; then
-    printf 'BIN:%s\n' "$p"
-    break
-  fi
-done
-if command -v "$bin_name" >/dev/null 2>&1; then
-  printf 'PATHBIN:%s\n' "$(command -v "$bin_name")"
-fi
-data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/idrex"
-if [ -d "$data_dir" ]; then
-  printf 'CWD:%s\n' "$data_dir"
-elif [ -d "$HOME" ]; then
-  printf 'CWD:%s\n' "$HOME"
-fi
-for d in "$IDREX_WAD_DIR" "$DOOMWADDIR" "${XDG_DATA_HOME:-$HOME/.local/share}/idrex/wads" "${XDG_DATA_HOME:-$HOME/.local/share}/idrex/pwads" "$HOME/Library/Application Support/idrex/wads" "$HOME/Library/Application Support/idrex/pwads" "/opt/homebrew/share/idrex/wads" "/opt/homebrew/share/idrex/pwads" "/usr/local/share/idrex/wads" "/usr/local/share/idrex/pwads"; do
-  [ -n "$d" ] && [ -d "$d" ] || continue
-  for f in "$d"/*.wad "$d"/*.WAD; do
-    [ -f "$f" ] && [ -r "$f" ] && printf 'WAD:%s\n' "$f"
-  done
-done
-]]
 
 local run_seq = 0
 local function make_run_dir()
@@ -176,28 +115,23 @@ run_dir="$1"; shift
 wad_arg="$1"; shift
 
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/idrex"
-[ -d "$data_dir" ] && cd "$data_dir"
-
-resolved_wad=""
-if [ -n "$wad_arg" ]; then
-  case "$wad_arg" in
-    */*) resolved_wad="$wad_arg" ;;
-    *)
-      for d in "$IDREX_WAD_DIR" "$DOOMWADDIR" "${XDG_DATA_HOME:-$HOME/.local/share}/idrex/wads" "$HOME/Library/Application Support/idrex/wads" "/opt/homebrew/share/idrex/wads" "/usr/local/share/idrex/wads"; do
-        [ -n "$d" ] && [ -f "$d/$wad_arg" ] && { resolved_wad="$d/$wad_arg"; break; }
-      done
-      [ -z "$resolved_wad" ] && resolved_wad="$wad_arg"
-      ;;
-  esac
-fi
+if [ -d "$data_dir" ]; then cd "$data_dir" || exit 1; fi
 
 exe="$bin"
-for p in "$HOME/.local/bin/$bin" "/opt/homebrew/bin/$bin" "/usr/local/bin/$bin"; do
-  if [ -x "$p" ]; then
-    exe="$p"
-    break
-  fi
-done
+if [ "$bin" != "__log__" ]; then
+  for p in "$HOME/.local/bin/$bin" "/opt/homebrew/bin/$bin" "/usr/local/bin/$bin"; do
+    if [ -x "$p" ]; then exe="$p"; break; fi
+  done
+fi
+
+# Probe through the same executable and working directory used for play.
+# An older binary may pass an unknown option straight through to Doom.
+if [ "$1" = "--list-wads" ]; then
+  case "$("$exe" --rex-help 2>&1)" in
+    *--list-wads*) exec "$exe" --list-wads ;;
+    *) exit 1 ;;
+  esac
+fi
 
 if [ "$bin" = "idrex" ]; then
   wants_audio=0
@@ -233,31 +167,27 @@ if [ "$bin" = "idrex" ]; then
   fi
 fi
 
-if [ -z "$run_dir" ]; then
-  if [ -n "$resolved_wad" ]; then
-    exec "$exe" "$@" -iwad "$resolved_wad"
-  else
-    exec "$exe" "$@"
-  fi
+if [ -n "$wad_arg" ]; then set -- "$@" -iwad "$wad_arg"; fi
+if [ -z "$run_dir" ]; then exec "$exe" "$@"; fi
+
+# A paired game and log pane share the same lifecycle in both directions.
+# A telemetry pane uses its own script and never owns the game.
+mkdir -p "$run_dir" || exit 1
+log_file="$run_dir/output.log"
+closed_flag="$run_dir/closed"
+if [ "$bin" = "__log__" ]; then
+  self_pid_file="$run_dir/log.pid"
+  peer_pid_file="$run_dir/game.pid"
+else
+  self_pid_file="$run_dir/game.pid"
+  peer_pid_file="$run_dir/log.pid"
 fi
 
-mkdir -p "$run_dir"
-log_file="$run_dir/output.log"
-self_pid_file="$run_dir/game.pid"
-peer_pid_file="$run_dir/log.pid"
-closed_flag="$run_dir/closed"
-
 [ -f "$closed_flag" ] && exit 0
-: > "$log_file"
-exec 2> "$log_file"
-export IDREX_LOG_FILE="$log_file"
 echo $$ > "$self_pid_file"
-
 child=""
-cleaned=0
 cleanup() {
-  [ "$cleaned" = "1" ] && return
-  cleaned=1
+  trap '' HUP INT TERM
   : > "$closed_flag" 2>/dev/null || true
   if [ -n "$child" ]; then
     kill -TERM "$child" 2>/dev/null || true
@@ -265,78 +195,30 @@ cleanup() {
   fi
   if [ -f "$peer_pid_file" ]; then
     peer_pid="$(cat "$peer_pid_file" 2>/dev/null)"
-    if [ -n "$peer_pid" ]; then
-      kill -TERM "$peer_pid" 2>/dev/null || true
-    fi
+    if [ -n "$peer_pid" ]; then kill -TERM "$peer_pid" 2>/dev/null || true; fi
   fi
   rm -f "$self_pid_file"
   if [ ! -f "$peer_pid_file" ]; then
-    rm -rf "$run_dir"
+    rm -f "$log_file" "$closed_flag"
+    rmdir "$run_dir" 2>/dev/null || true
   fi
 }
-
-trap 'peer_closed=1; cleanup; exit 0' HUP INT TERM
+trap 'exit 0' HUP INT TERM
 trap 'cleanup' EXIT
-peer_closed=0
 
-if [ -n "$resolved_wad" ]; then
-  "$exe" "$@" -iwad "$resolved_wad" < /dev/tty &
+if [ "$bin" = "__log__" ]; then
+  touch "$log_file"
+  tail -n +1 -F "$log_file" &
 else
+  exec 2> "$log_file"
+  export IDREX_LOG_FILE="$log_file"
   "$exe" "$@" < /dev/tty &
 fi
 child=$!
-
 wait "$child"
 rc=$?
-cleanup
-if [ "$peer_closed" = "1" ] || [ "$rc" -eq 0 ]; then
-  exit 0
-fi
+child=""
 exit "$rc"
-]]
-
-local log_script = [[
-run_dir="$1"
-mkdir -p "$run_dir"
-log_file="$run_dir/output.log"
-self_pid_file="$run_dir/log.pid"
-peer_pid_file="$run_dir/game.pid"
-closed_flag="$run_dir/closed"
-
-[ -f "$closed_flag" ] && exit 0
-touch "$log_file"
-echo $$ > "$self_pid_file"
-
-tail_pid=""
-cleaned=0
-cleanup() {
-  [ "$cleaned" = "1" ] && return
-  cleaned=1
-  : > "$closed_flag" 2>/dev/null || true
-  if [ -n "$tail_pid" ]; then
-    kill -TERM "$tail_pid" 2>/dev/null || true
-    wait "$tail_pid" 2>/dev/null || true
-  fi
-  if [ -f "$peer_pid_file" ]; then
-    peer_pid="$(cat "$peer_pid_file" 2>/dev/null)"
-    if [ -n "$peer_pid" ]; then
-      kill -TERM "$peer_pid" 2>/dev/null || true
-    fi
-  fi
-  rm -f "$self_pid_file"
-  if [ ! -f "$peer_pid_file" ]; then
-    rm -rf "$run_dir"
-  fi
-}
-
-trap 'cleanup; exit 0' HUP INT TERM
-trap 'cleanup' EXIT
-
-tail -n +1 -F "$log_file" &
-tail_pid=$!
-wait "$tail_pid"
-cleanup
-exit 0
 ]]
 
 local telemetry_script = [[
@@ -375,69 +257,6 @@ cleanup
 exit 0
 ]]
 
-local function has_exec_session()
-  return type(rex.exec) == "table" and type(rex.exec.session) == "function"
-end
-
--- Forward-compatible: when running on a Rex version with rex.exec.session,
--- probe WADs on the target host to populate the multi-WAD picker. On Rex 1.0.1
--- (where rex.exec.session is unavailable), return empty so idrex performs its
--- own native IWAD auto-discovery on the target host.
-local function probe_session_host(bin_name)
-  local info = { bin = nil, cwd = nil, wads = {} }
-  if not has_exec_session() then
-    return info
-  end
-
-  local res = rex.exec.session({ "/bin/sh", "-c", probe_script, "_", bin_name })
-  if not res or not res.ok or not res.output then
-    return info
-  end
-
-  local path_bin = nil
-  local seen = {}
-  for line in res.output:gmatch("[^\r\n]+") do
-    local bin = line:match("^BIN:(.+)$")
-    if bin and not info.bin then info.bin = bin end
-    local pbin = line:match("^PATHBIN:(.+)$")
-    if pbin and not path_bin then path_bin = pbin end
-    local cwd = line:match("^CWD:(.+)$")
-    if cwd and not info.cwd then info.cwd = cwd end
-    local wad_path = line:match("^WAD:(.+)$")
-    if wad_path and not seen[wad_path] then
-      seen[wad_path] = true
-      local dir, filename = wad_path:match("^(.*)/([^/]+)$")
-      filename = filename or wad_path
-      dir = dir or ""
-      local lower = filename:lower()
-      local is_pwad_dir = dir:lower():match("/pwads$") ~= nil
-      table.insert(info.wads, {
-        id       = wad_path,
-        filename = filename,
-        title    = friendly_titles[lower] or filename,
-        subtitle = dir,
-        is_pwad  = is_pwad_dir or (not known_iwads[lower]),
-      })
-    end
-  end
-
-  if not info.bin and path_bin then info.bin = path_bin end
-
-  sort_wads(info.wads)
-
-  return info
-end
-
-local function discover_wads(ctx)
-  if has_exec_session() then
-    local wads = probe_session_host("idrex").wads
-    if #wads > 0 then
-      return wads
-    end
-  end
-  return discover_wads_via_list_dir(ctx)
-end
-
 local function make_launch_command(bin_name, run_dir, wad_arg, extra_args)
   local cmd = {
     "/bin/sh", "-c", launch_script, "_",
@@ -453,14 +272,32 @@ local function make_launch_command(bin_name, run_dir, wad_arg, extra_args)
   return cmd
 end
 
-local function make_log_block(run_dir)
+local function discover_wads(ctx)
+  if type(rex.exec) == "table" and type(rex.exec.session) == "function" then
+    local probe = make_launch_command("idrex", "", "", { "--list-wads" })
+    local ok, res = pcall(rex.exec.session, probe)
+    if ok and res and res.ok and type(res.output) == "string" then
+      local seen, wads = {}, {}
+      for line in res.output:gmatch("[^\r\n]+") do
+        local kind, path = line:match("^([IP]WAD)\t(.+)$")
+        if path then add_wad(wads, seen, path, kind) end
+      end
+      sort_wads(wads)
+      return wads
+    end
+  end
+  return discover_wads_via_list_dir(ctx)
+end
+
+local function shell_block(command)
   return rex.layout.block{
     flavor  = "com.superlogical.terminal.shell",
-    options = {
-      shell   = "none",
-      command = { "/bin/sh", "-c", log_script, "_", run_dir },
-    },
+    options = { shell = "none", command = command },
   }
+end
+
+local function make_log_block(run_dir)
+  return shell_block(make_launch_command("__log__", run_dir))
 end
 
 local function focus_new_window(ctx, win)
@@ -583,9 +420,9 @@ if [ -n "$remote_server" ]; then start_forward; fi
 set -- --host 127.0.0.1 --port "$local_port" --connect-timeout 15
 if [ -n "$game_block_id" ] && [ -n "$session_id" ]; then
   if [ -n "$remote_server" ]; then
-    "$rex_bin" -S "$remote_server" do -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
+    "$rex_bin" -S "$remote_server" "do" -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
   else
-    "$rex_bin" do -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
+    "$rex_bin" "do" -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
   fi
   watch_pid=$!
 else
@@ -640,17 +477,15 @@ end
 local function find_local_audio_bin()
   local home = os.getenv("HOME") or ""
   local candidates = {
-    home ~= "" and (home .. "/.local/bin/idrex_audio") or nil,
     "/opt/homebrew/bin/idrex_audio",
     "/usr/local/bin/idrex_audio",
   }
-  for _, p in ipairs(candidates) do
-    if p then
-      local f = io.open(p, "r")
-      if f then
-        f:close()
-        return p
-      end
+  if home ~= "" then table.insert(candidates, 1, home .. "/.local/bin/idrex_audio") end
+  for _, path in ipairs(candidates) do
+    local file = io.open(path, "r")
+    if file then
+      file:close()
+      return path
     end
   end
   return nil
@@ -686,99 +521,72 @@ local function start_native_audio_supervisor(audio_bin, local_port, ctx, remote_
   return h ~= nil
 end
 
-local function run_idrex_play(ctx, args)
-  local wad = args.wad
-  local pwad = args.pwad
-  local wads_by_id = {}
+local function picker_item(w)
+  return {
+    id = w.id, title = w.title, subtitle = w.subtitle,
+    icon = w.is_pwad and "code" or "package",
+    detail = w.is_pwad and "PWAD" or w.filename,
+  }
+end
 
-  if (wad == nil or wad == "") and (pwad == nil or pwad == "") then
-    local wads = discover_wads(ctx)
-    if #wads > 1 then
-      local items = {}
-      for _, w in ipairs(wads) do
-        wads_by_id[w.id] = w
-        table.insert(items, {
-          id       = w.id,
-          title    = w.title,
-          subtitle = w.subtitle,
-          icon     = w.is_pwad and "code" or "package",
-          detail   = w.is_pwad and "PWAD" or w.filename,
-        })
-      end
-      local picked = rex.ui.pick{
-        title       = (args.audio_auto or args.audio_open) and "iDRex (Audio) — Choose Game" or "iDRex — Choose Game",
-        placeholder = "Filter games (WADs / PWADs)",
-        items       = items,
-      }
-      if picked == nil then return end
-
-      local chosen = wads_by_id[picked]
-      if chosen and chosen.is_pwad then
-        pwad = chosen.id
-        wad = nil
-        local base_items = {
-          {
-            id       = "__auto__",
-            title    = "Auto-detect base IWAD",
-            subtitle = "Matches Doom 1 / Doom 2 maps (or runs standalone if IWAD)",
-            icon     = "star",
-          },
-        }
-        for _, w in ipairs(wads) do
-          if not w.is_pwad and not shareware_iwads[w.filename:lower()] then
-            table.insert(base_items, {
-              id       = w.id,
-              title    = w.title,
-              subtitle = w.subtitle,
-              icon     = "package",
-              detail   = w.filename,
-            })
-          end
-        end
-        local base = rex.ui.pick{
-          title       = "Base IWAD for " .. chosen.filename,
-          placeholder = "Choose base IWAD (or auto-detect)",
-          items       = base_items,
-        }
-        if base == nil then return end
-        if base == "__auto__" then
-          -- Let idrex inspect the 4-byte header: run standalone if IWAD,
-          -- or auto-promote to -file with a matching non-shareware base IWAD.
-          wad = pwad
-          pwad = nil
-        else
-          wad = base
-        end
-      else
-        wad = picked
-      end
-    elseif #wads == 1 then
-      wad = wads[1].id
-    end
-  end
-
-  local chosen_title = nil
-  local pwad_list = {}
-  if pwad ~= nil and pwad ~= "" then
-    for entry in pwad:gmatch("[^,]+") do
+local function choose_game(ctx, args)
+  -- Commas separate explicit CLI arguments only. A picker result is always
+  -- a single path, even if the selected filename contains a comma.
+  if (args.wad and args.wad ~= "") or (args.pwad and args.pwad ~= "") then
+    local mods = {}
+    for entry in (args.pwad or ""):gmatch("[^,]+") do
       local trimmed = entry:match("^%s*(.-)%s*$")
-      if trimmed ~= "" then
-        table.insert(pwad_list, trimmed)
-      end
+      if trimmed ~= "" then table.insert(mods, trimmed) end
     end
+    return args.wad or "", mods
   end
 
-  if #pwad_list > 0 then
-    chosen_title = pwad_list[1]:match("([^/]+)$") or pwad_list[1]
-  elseif wad ~= nil and wad ~= "" then
-    local fname = wad:match("([^/]+)$") or wad
-    chosen_title = friendly_titles[fname:lower()] or fname
+  local wads = discover_wads(ctx)
+  if #wads == 0 then return "", {} end
+  if #wads == 1 then return wads[1].id, {} end
+
+  local games_by_id, items, bases = {}, {}, {
+    {
+      id = "__auto__", title = "Auto-detect base IWAD", icon = "star",
+      subtitle = "Match Doom 1 or Doom 2 maps, or run a standalone game",
+    },
+  }
+  for _, w in ipairs(wads) do
+    games_by_id[w.id] = w
+    table.insert(items, picker_item(w))
+    if not w.is_pwad and not w.shareware then table.insert(bases, picker_item(w)) end
   end
+  local picked = rex.ui.pick{
+    title = (args.audio_auto or args.audio_open) and "iDRex (Audio) — Choose Game" or "iDRex — Choose Game",
+    placeholder = "Filter games (WADs / PWADs)",
+    items = items,
+  }
+  local chosen = games_by_id[picked]
+  if not chosen then return nil end
+  if not chosen.is_pwad then return chosen.id, {} end
+  local base = rex.ui.pick{
+    title = "Base IWAD for " .. chosen.filename,
+    placeholder = "Choose base IWAD (or auto-detect)",
+    items = bases,
+  }
+  if not base then return nil end
+  if base == "__auto__" then return chosen.id, {} end
+  return base, { chosen.id }
+end
+
+local function run_idrex_play(ctx, args)
+  local wad, pwad_list = choose_game(ctx, args)
+  if not wad then return end
 
   local extra = {}
   if args.fps ~= nil then
     table.insert(extra, "--fps")
     table.insert(extra, tostring(args.fps))
+  end
+
+  if args.save_dir and args.save_dir ~= "" then
+    table.insert(extra, "--save-dir")
+    table.insert(extra, args.save_dir)
   end
 
   local native_audio = nil
@@ -814,13 +622,7 @@ local function run_idrex_play(ctx, args)
   end
 
   local run_dir = args.logs and make_run_dir() or ""
-  local game_block = rex.layout.block{
-    flavor  = "com.superlogical.terminal.shell",
-    options = {
-      shell   = "none",
-      command = make_launch_command("idrex", run_dir, wad, extra),
-    },
-  }
+  local game_block = shell_block(make_launch_command("idrex", run_dir, wad, extra))
 
   local layout
   if args.logs then
@@ -835,13 +637,14 @@ local function run_idrex_play(ctx, args)
   }
   if err ~= nil then error(err, 0) end
   if native_audio then
-    start_native_audio_supervisor(
+    local started = start_native_audio_supervisor(
       native_audio.audio_bin,
       native_audio.local_port,
       ctx,
       native_audio.remote_port,
       win.block_ids and win.block_ids[1] or nil
     )
+    if not started then error("Game opened but the native audio receiver could not start.", 0) end
   end
   focus_new_window(ctx, win)
   return { window_id = win.window_id, block_ids = win.block_ids }
@@ -856,6 +659,7 @@ rex.action{
   args        = {
     wad        = "string?",
     pwad       = "string?",
+    save_dir   = "string?",
     fps        = "integer?",
     logs       = "boolean?",
     audio      = "boolean?",
@@ -875,6 +679,7 @@ rex.action{
   args        = {
     wad     = "string?",
     pwad    = "string?",
+    save_dir = "string?",
     fps     = "integer?",
     logs    = "boolean?",
     browser = "boolean?",
@@ -923,13 +728,7 @@ rex.action{
     end
 
     local run_dir = make_run_dir()
-    local bench_block = rex.layout.block{
-      flavor  = "com.superlogical.terminal.shell",
-      options = {
-        shell   = "none",
-        command = make_launch_command("rex_gfx_bench", run_dir, nil, extra),
-      },
-    }
+    local bench_block = shell_block(make_launch_command("rex_gfx_bench", run_dir, nil, extra))
 
     local win, err = rex.session.new_window{
       window_label = "iDRex Bench",
@@ -953,13 +752,8 @@ local function is_idrex_proc(p)
   if type(p) ~= "table" then
     return false, nil
   end
-  local candidates = {
-    p.name,
-    basename(p.invoked_path),
-    basename(p.path),
-    basename(p.argv0),
-  }
-  for _, c in ipairs(candidates) do
+  for _, field in ipairs({ "name", "invoked_path", "path", "argv0" }) do
+    local c = basename(p[field])
     if c == "idrex" or c == "rex_gfx_bench" then
       return true, c
     end

@@ -59,6 +59,29 @@ class ReceiverTests(unittest.TestCase):
         self.assertIn("chunks=1", out)
         self.assertIn("buffer=70ms", out)
 
+    def test_bursts_increase_adaptive_target(self):
+        proc, conn = self.connect("--exit-on-eof", "--connect-timeout", "2")
+        conn.sendall(CHUNK)
+        for _ in range(5):
+            time.sleep(0.10)
+            conn.sendall(CHUNK * 10)
+        conn.close()
+        _, out = proc.communicate(timeout=2)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("chunks=51", out)
+        self.assertIn("target=160ms", out)
+
+    def test_timeout_also_applies_on_reconnect(self):
+        proc, conn = self.connect("--connect-timeout", "0.45")
+        conn.sendall(CHUNK)
+        conn.close()
+        with self.server.accept()[0] as replacement:
+            replacement.sendall(CHUNK[:3])
+            _, out = proc.communicate(timeout=2)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("timed out", out)
+        self.assertIn("chunks=1", out)
+
     def test_reconnect_starts_at_a_fresh_chunk(self):
         proc, first = self.connect("--duration", "1.0", "--connect-timeout", "0.5")
         first.sendall(CHUNK + CHUNK[:-1])

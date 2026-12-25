@@ -4,6 +4,7 @@
 #include "kitty_input.h"
 #include "rex_status.h"
 #include "rex_tty.h"
+#include "rex_args.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -102,9 +103,8 @@ int main(int argc, char **argv) {
     double duration_s = 0.0;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
-            target_fps = atoi(argv[++i]);
-            if (target_fps < 1) target_fps = 1;
+        if (strcmp(argv[i], "--fps") == 0) {
+            if (!rex_int_arg("--fps", argv[++i], 1, INT_MAX, &target_fps)) return 1;
         } else if (strcmp(argv[i], "--no-zlib") == 0) {
             use_zlib = 0;
         } else if (strcmp(argv[i], "--halfblock") == 0) {
@@ -113,10 +113,10 @@ int main(int argc, char **argv) {
             burst_mode = 1;
             duration_s = 3.0;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
-                duration_s = atof(argv[++i]);
+                if (!rex_seconds_arg("--burst", argv[++i], &duration_s)) return 1;
             }
-        } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
-            duration_s = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--duration") == 0) {
+            if (!rex_seconds_arg("--duration", argv[++i], &duration_s)) return 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (rex_tty_init() != 0) {
+    if (rex_tty_init(1) != 0) {
         return 1;
     }
 

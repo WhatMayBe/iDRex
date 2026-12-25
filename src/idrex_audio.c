@@ -1,5 +1,6 @@
 #include "audio_jitter.h"
 #include "rex_sound.h"
+#include "rex_args.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <fcntl.h>
@@ -268,17 +269,14 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             host = argv[++i];
-        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            port = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--buffer-ms") == 0 && i + 1 < argc) {
-            buffer_ms = atoi(argv[++i]);
-            if (buffer_ms < 20) buffer_ms = 20;
-            if (buffer_ms > 500) buffer_ms = 500;
-        } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
-            duration_s = atof(argv[++i]);
-        } else if (strcmp(argv[i], "--connect-timeout") == 0 && i + 1 < argc) {
-            connect_timeout_s = atof(argv[++i]);
-            if (connect_timeout_s < 0.0) connect_timeout_s = 0.0;
+        } else if (strcmp(argv[i], "--port") == 0) {
+            if (!rex_int_arg("--port", argv[++i], 1, 65535, &port)) return 1;
+        } else if (strcmp(argv[i], "--buffer-ms") == 0) {
+            if (!rex_int_arg("--buffer-ms", argv[++i], 20, 500, &buffer_ms)) return 1;
+        } else if (strcmp(argv[i], "--duration") == 0) {
+            if (!rex_seconds_arg("--duration", argv[++i], &duration_s)) return 1;
+        } else if (strcmp(argv[i], "--connect-timeout") == 0) {
+            if (!rex_seconds_arg("--connect-timeout", argv[++i], &connect_timeout_s)) return 1;
             connect_timeout_set = 1;
         } else if (strcmp(argv[i], "--exit-on-eof") == 0) {
             exit_on_eof = 1;
@@ -302,10 +300,6 @@ int main(int argc, char **argv) {
     signal(SIGHUP, handle_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    if (port < 1 || port > 65535 || !isfinite(duration_s) || !isfinite(connect_timeout_s)) {
-        print_usage(argv[0]);
-        return 1;
-    }
     audio_jitter_t jitter = {.target_ms = buffer_ms ? buffer_ms : JITTER_START_MS};
 
     AudioQueueRef aq = NULL;

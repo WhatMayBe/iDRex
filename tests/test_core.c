@@ -108,6 +108,17 @@ static void test_keyboard(void) {
     CHECK(empty());
     feed("\033[1;1:3D");
     CHECK(event(0, KEY_LEFTARROW));
+    /* A mode report can arrive between an unmodified CSI press and its
+     * release. The pending legacy timer must no longer expire the hold. */
+    kitty_input_init();
+    feed("\033[A\033[?11u");
+    CHECK(event(1, KEY_UPARROW));
+    now += 500;
+    feed("");
+    CHECK(empty());
+    feed("\033[1;1:3A");
+    CHECK(event(0, KEY_UPARROW));
+    CHECK(empty());
     feed("\033[113;5u");
     CHECK(kitty_input_quit_requested());
 }
@@ -177,12 +188,15 @@ static void test_pacing(void) {
 
     /* A 35 Hz engine provides a draw opportunity every 28 or 29 ms. */
     for (unsigned int fps = 1; fps <= 35; fps++) {
-        frame_pacer_t p = {0};
-        unsigned count = 0;
+        frame_pacer_t p = {0}, engine = {0};
+        unsigned count = 0, drawn = 0;
         for (unsigned tick = 0; tick < 350; tick++) {
-            count += frame_due(&p, (tick * 1000 + 34) / 35, fps, 0);
+            unsigned ms = (tick * 1000 + 34) / 35;
+            count += frame_due(&p, ms, fps, 0);
+            drawn += game_frame_due(&engine, ms, fps, 0);
         }
         CHECK(count == fps * 10);
+        CHECK(drawn == fps * 10);
         CHECK(frame_due(&p, 60000, fps, 0));
         CHECK(!frame_due(&p, 60001, fps, 0));
         CHECK(frame_due(&p, 60001, fps, 1));

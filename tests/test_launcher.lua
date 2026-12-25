@@ -1,0 +1,96 @@
+-- Exercise actions through the registration API without a running Rex server.
+local actions, launched, supervisor = {}, nil, nil
+local ctx = { block_id = "game", session_id = "session", server = "remote", client_id = "mac" }
+local view = { session_id = "session", windows = {
+  { window_id = "window", layers = { { blocks = { { block_id = "game" } } } } }
+} }
+local function capture_supervisor(command, options)
+  assert(options.detach)
+  supervisor = command
+  return {}
+end
+rex = {
+  action = function(def) actions[def.name] = def.run end,
+  layout = {
+    block = function(spec) return spec end,
+    horizontal = function(_, game, log) return { game = game, log = log } end,
+  },
+  session = {
+    view = function() return view end,
+    new_window = function(spec)
+      launched = spec.layout
+      return { window_id = "window", block_ids = { "game" } }
+    end,
+    focus_block = function() end,
+  },
+  block = {
+    call = function(_, op, args)
+      if op == "process" then return { foreground = { pid = 123, argv0 = "/bin/idrex" } } end
+      if op == "list_dir" and args.path == "~/.local/share/idrex/wads" then
+        return { status = "ok", path = "/games", entries = {
+          { file = true, name = "DOOM2.WAD" }, { file = true, name = "extra.wad" },
+          { file = true, name = "ignore.txt" },
+        } }
+      end
+    end,
+  },
+  exec = { start = capture_supervisor },
+  ui = {},
+}
+local launcher = dofile("rex/idrex.lua")
+local wads = launcher.discover_wads(ctx)
+assert(#wads == 2 and wads[1].title == "Doom II" and wads[2].is_pwad)
+local running = launcher.find_running_idrex_blocks(ctx)
+assert(#running == 1 and running[1].pid == 123)
+
+local probe
+rex.exec.session = function(command)
+  probe = command
+  return { ok = true, output = table.concat({
+    "PWAD\t/games/mod, one.wad", "IWAD\t/games/pwads/user game.wad",
+    "IWAD\t/games/doom1.wad", "PWAD\t/games/mod, one.wad",
+  }, "\n") }
+end
+wads = launcher.discover_wads(ctx)
+assert(probe[#probe] == "--list-wads")
+assert(#wads == 3 and wads[3].is_pwad and not wads[2].is_pwad)
+local picks = 0
+rex.ui.pick = function(picker)
+  picks = picks + 1
+  if picks == 1 then return picker.items[3].id end
+  assert(#picker.items == 2) -- automatic base or the non-shareware game
+  return picker.items[2].id
+end
+actions.idrex(ctx, {fps = 25})
+local command = launched.options.command
+assert(command[7] == "/games/pwads/user game.wad")
+assert(table.concat(command, " ", 8) == "--fps 25 -file /games/mod, one.wad")
+assert(#command == 11 and command[11] == "/games/mod, one.wad")
+local previous = launched
+rex.ui.pick = function() return nil end
+assert(actions.idrex(ctx, {}) == nil and launched == previous)
+rex.exec.session = function() error("old host") end
+assert(#launcher.discover_wads(ctx) == 2)
+
+local original_open = io.open
+io.open = function(name)
+  if name:match("/idrex_audio$") then return { close = function() end } end
+end
+actions.idrex_audio(ctx, {wad = "doom2.wad"})
+assert(supervisor and supervisor[7] == "remote" and supervisor[10] == "game")
+assert(tonumber(supervisor[6]) == tonumber(supervisor[9]) + 10000)
+assert(launched.options.command[10] == supervisor[9])
+supervisor = nil
+rex.exec.start = nil
+actions.idrex_audio(ctx, {wad = "doom2.wad"})
+assert(not supervisor and launched.options.command[8] == "--audio-open")
+rex.exec.start = capture_supervisor
+actions.idrex_audio(ctx, {wad = "doom2.wad", browser = true})
+assert(not supervisor and launched.options.command[8] == "--audio-open")
+io.open = original_open
+
+actions.idrex(ctx, {wad = "game.wad", pwad = "a.wad, b c.wad", logs = true})
+command = launched.game.options.command
+assert(command[6] == launched.log.options.command[6])
+assert(command[8] == "-file" and command[9] == "a.wad" and command[10] == "b c.wad")
+print("Rex launcher tests passed")

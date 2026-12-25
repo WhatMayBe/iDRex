@@ -3,22 +3,25 @@
 #include "rex_audio_srv.h"
 #include "rex_sound.h"
 
-#include <assert.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
+#define CHECK(test) do { \
+    if (!(test)) { fprintf(stderr, "server check failed: %s\n", #test); return 1; } \
+} while (0)
+
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    CHECK(argc == 3);
     rex_audio_srv_config_t cfg = {atoi(argv[1]), atoi(argv[2])};
     rex_audio_srv_config_t clash = {cfg.pcm_port, cfg.pcm_port};
-    assert(rex_audio_srv_start(&clash) == -1);
-    assert(rex_audio_srv_get_stats().pcm_port == 0);
-    assert(rex_audio_srv_start(&cfg) == 0);
-    assert(rex_audio_srv_start(&cfg) == -1);
+    CHECK(rex_audio_srv_start(&clash) == -1);
+    CHECK(rex_audio_srv_get_stats().pcm_port == 0);
+    CHECK(rex_audio_srv_start(&cfg) == 0);
+    CHECK(rex_audio_srv_start(&cfg) == -1);
     rex_audio_srv_stop();
-    assert(rex_audio_srv_start(&cfg) == 0);
+    CHECK(rex_audio_srv_start(&cfg) == 0);
     puts("ready");
     fflush(stdout);
     struct pollfd parent = {.fd = STDIN_FILENO, .events = POLLIN};
@@ -28,6 +31,6 @@ int main(int argc, char **argv) {
     }
     rex_audio_srv_stop();
     rex_audio_srv_stop();
-    assert(rex_audio_srv_get_stats().ws_port == 0);
+    CHECK(rex_audio_srv_get_stats().ws_port == 0);
     return 0;
 }

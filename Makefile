@@ -1,9 +1,6 @@
 CC       := clang
-CFLAGS   = -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations \
-            -Wno-pointer-sign -Wno-format-security -D_DEFAULT_SOURCE \
-            -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
-            -Isrc -I$(OBJDIR)/src -Ithird_party/doomgeneric/doomgeneric
-LDFLAGS  :=
+CFLAGS   ?= -O2 -Wall -Wextra -Wno-deprecated-declarations
+LDFLAGS  ?=
 LIBS     := -lm -lz -lpthread
 
 OBJDIR         := build
@@ -13,10 +10,14 @@ BINDIR         := $(PREFIX)/bin
 DATADIR        := $(PREFIX)/share/idrex
 REX_CONFIG_DIR ?= $(HOME)/.config/rex
 
+IDREX_CPPFLAGS = -D_DEFAULT_SOURCE -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
+                 -Isrc -I$(OBJDIR)/src -I$(DOOM_DIR)
+
 COMMON_SRCS  := src/rex_tty.c src/kitty_gfx.c src/kitty_input.c src/rex_status.c
 COMMON_OBJS  := $(patsubst src/%.c,$(OBJDIR)/src/%.o,$(COMMON_SRCS))
 BENCH_OBJ    := $(OBJDIR)/src/rex_gfx_bench.o
-DOOM_REX_OBJ := $(OBJDIR)/src/doomgeneric_rex.o $(OBJDIR)/src/rex_saves.o $(OBJDIR)/src/rex_sound.o $(OBJDIR)/src/rex_audio_srv.o
+DOOM_REX_OBJ := $(addprefix $(OBJDIR)/src/,doomgeneric_rex.o rex_wad.o rex_saves.o \
+                                          rex_sound.o rex_audio_srv.o)
 
 # Non-SDL upstream doomgeneric sources (omitting doomgeneric_xlib.c).
 DOOM_OBJS_NAMES := \
@@ -35,7 +36,7 @@ DOOM_OBJS_NAMES := \
 
 DOOM_OBJS := $(addprefix $(OBJDIR)/doom/,$(DOOM_OBJS_NAMES))
 
-FREE_WADS := doom1.wad freedoom1.wad freedoom2.wad freedm.wad hacx.wad
+FREE_WADS := $(shell awk '{print $$2}' scripts/wads.sha256)
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -47,22 +48,24 @@ AUDIO_CLIENT_TARGET :=
 endif
 
 SRC_OBJS := $(COMMON_OBJS) $(BENCH_OBJ) $(DOOM_REX_OBJ) $(AUDIO_CLIENT_OBJ)
-SRC_DEPS := $(SRC_OBJS:.o=.d)
+DEPS := $(SRC_OBJS:.o=.d) $(DOOM_OBJS:.o=.d)
 
-.PHONY: all deps install update uninstall clean
+.PHONY: all deps engine bundled-wads install update uninstall clean
 
 all: rex_gfx_bench idrex $(AUDIO_CLIENT_TARGET)
 
-deps:
-	@missing=0; \
-	[ -f "$(DOOM_DIR)/doomgeneric.c" ] || missing=1; \
-	for w in $(FREE_WADS); do [ -f "wads/$$w" ] || missing=1; done; \
-	if [ "$$missing" = "1" ]; then ./scripts/fetch_deps.sh; fi
+deps: engine bundled-wads
 
-install: deps all
+engine:
+	@./scripts/fetch_deps.sh --engine-only
+
+bundled-wads:
+	@./scripts/fetch_deps.sh --wads-only
+
+install: all bundled-wads
 	install -d "$(BINDIR)" "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(REX_CONFIG_DIR)"
 	install -m 755 idrex rex_gfx_bench $(AUDIO_CLIENT_TARGET) "$(BINDIR)/"
-	install -m 644 wads/*.wad "$(DATADIR)/wads/"
+	install -m 644 $(addprefix wads/,$(FREE_WADS)) "$(DATADIR)/wads/"
 	install -m 644 rex/idrex.lua "$(REX_CONFIG_DIR)/idrex.lua"
 	@echo ""
 	@echo "[install] Installed idrex, rex_gfx_bench$(if $(AUDIO_CLIENT_TARGET), & $(AUDIO_CLIENT_TARGET),) to $(BINDIR)"
@@ -110,9 +113,16 @@ $(OBJDIR)/src/player.inc: web/player.html | $(OBJDIR)/src
 $(OBJDIR)/src/rex_audio_srv.o: $(OBJDIR)/src/player.inc
 $(OBJDIR)/src/%.o: src/%.c | $(OBJDIR)/src
 	@echo "[cc] $<"
-	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
-# Compiler flag changes, including the two redirects, invalidate cached objects.
+# A fresh checkout has neither sources nor headers. Tell make which files
+# the shared fetch supplies before resolving the implicit object rules.
+$(addprefix $(DOOM_DIR)/,$(DOOM_OBJS_NAMES:.o=.c)): | engine
+	@test -f "$@"
+
+$(COMMON_OBJS) $(BENCH_OBJ) $(DOOM_REX_OBJ): | engine
+
+# Rebuild when the Makefile changes the object rules or symbol redirects.
 $(DOOM_OBJS) $(SRC_OBJS): Makefile
 
 # Only redirect the upstream call site or definition, respectively.
@@ -121,7 +131,7 @@ $(OBJDIR)/doom/i_system.o: DOOM_FLAGS += -DI_Error=idrex_engine_error
 
 $(OBJDIR)/doom/%.o: $(DOOM_DIR)/%.c | $(OBJDIR)/doom
 	@echo "[cc] $<"
-	$(CC) $(CFLAGS) $(DOOM_FLAGS) -w -c $< -o $@
+	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(DOOM_FLAGS) -MMD -MP -w -c $< -o $@
 
 $(OBJDIR)/src $(OBJDIR)/doom:
 	mkdir -p $@
@@ -130,15 +140,18 @@ clean:
 	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
 
 .PHONY: test
-$(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o src/frame_pacer.h src/audio_jitter.h
-	$(CC) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
+$(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o \
+                     src/frame_pacer.h src/audio_jitter.h
+	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
 
-$(OBJDIR)/test_audio_server: tests/audio_server.c $(OBJDIR)/src/rex_audio_srv.o $(OBJDIR)/src/kitty_gfx.o $(OBJDIR)/src/rex_tty.o
-	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
+$(OBJDIR)/test_audio_server: tests/audio_server.c $(OBJDIR)/src/rex_audio_srv.o \
+                             $(OBJDIR)/src/kitty_gfx.o $(OBJDIR)/src/rex_tty.o
+	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
 
 test: all $(OBJDIR)/test_core $(OBJDIR)/test_audio_server
 	$(OBJDIR)/test_core
 	@if command -v node >/dev/null; then node tests/test_player.js; else echo "Skipping browser tests (Node.js unavailable)"; fi
+	@if command -v lua >/dev/null; then lua tests/test_launcher.lua; else echo "Skipping launcher tests (Lua unavailable)"; fi
 	python3 -B -m unittest discover -s tests -v
 
--include $(SRC_DEPS)
+-include $(DEPS)

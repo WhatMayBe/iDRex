@@ -110,9 +110,42 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
 
-    def test_older_host_launches_without_audio_flags(self):
+    def launch(self, binary, *extra, run_dir="", wad="", env=None):
         lua = (ROOT / "rex/idrex.lua").read_text()
         launch = re.search(r"local launch_script = \[\[(.*?)\]\]", lua, re.S)[1]
+        args = ["/bin/sh", "-c", launch, "_", binary, run_dir, wad, *extra]
+        return Terminal(self.home, args, log=False, env=env)
+
+    def test_paired_panes_close_in_both_directions(self):
+        stub = self.home / ".local/bin/rex_gfx_bench"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("#!/bin/sh\ntrap 'exit 0' TERM\necho running >&2\n"
+                        "while :; do sleep 0.05; done\n")
+        stub.chmod(0o755)
+        for close_game in (True, False):
+            run = self.home / "paired"
+            with self.subTest(close_game=close_game), \
+                    self.launch("__log__", run_dir=run) as log, \
+                    self.launch("rex_gfx_bench", run_dir=run) as game:
+                log.wait(lambda: b"running" in log.output)
+                os.kill(game.pid if close_game else log.pid, signal.SIGTERM)
+                self.assertEqual(game.finish(), 0)
+                self.assertEqual(log.finish(), 0)
+                self.assertFalse(run.exists())
+
+    def test_host_probe_uses_installed_binary(self):
+        binary = self.home / ".local/bin/idrex"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(GAME)
+        wad = self.home / "data/idrex/wads/test game.wad"
+        wad.parent.mkdir(parents=True)
+        wad.write_bytes(struct.pack("<4sII", b"IWAD", 0, 12))
+        with self.launch("idrex", "--list-wads") as probe:
+            self.assertEqual(probe.finish(), 0)
+            self.assertIn(f"IWAD\t{wad.resolve()}".encode(), probe.output)
+            self.assertNotIn(ENTER, probe.output)
+
+    def test_older_host_launches_without_audio_flags(self):
         stub = self.home / ".local/bin/idrex"
         stub.parent.mkdir(parents=True)
         stub.write_text("#!/bin/sh\nif [ \"$1\" = --rex-help ]; then echo 'old help';"
@@ -120,9 +153,8 @@ class RuntimeTests(unittest.TestCase):
         stub.chmod(0o755)
         for flags in (["--audio", "--audio-pcm-port", "19930", "--audio-ws-port", "0"],
                       ["--audio-open"]):
-            args = ["/bin/sh", "-c", launch, "_", "idrex", "", "freedoom1.wad",
-                    "--fps", "25", *flags, "-file", "one mod.wad", "two.wad"]
-            with self.subTest(flags=flags), Terminal(self.home, args) as t:
+            args = ["--fps", "25", *flags, "-file", "one mod.wad", "two.wad"]
+            with self.subTest(flags=flags), self.launch("idrex", *args, wad="freedoom1.wad") as t:
                 t.wait(lambda: b"Press Enter" in t.output)
                 t.send(b"\n")
                 self.assertEqual(t.finish(), 0)
@@ -227,6 +259,52 @@ class SaveTests(unittest.TestCase):
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
 
+    def test_mod_map_family_selects_compatible_base_across_dirs(self):
+        for folder, n in (("wads", 1), ("data/idrex/wads", 2)):
+            path = self.home / folder / f"freedoom{n}.wad"
+            path.parent.mkdir(parents=True)
+            path.symlink_to(WADS / path.name)
+        mod = self.home / "wads" / "Mod.WAD"
+        for lump, n in ((b"MAP99", 2), (b"E9M9", 1)):
+            mod.write_bytes(struct.pack("<4sIIII8s", b"PWAD", 1, 12, 12, 0, lump))
+            with self.subTest(lump=lump), Terminal(self.home, [GAME, "-iwad", "mod.wad", "-nosound"]) as t:
+                t.wait(lambda: b"I_InitGraphics: Auto-scaling" in t.log.read_bytes())
+                self.assertIn(f"freedoom{n}.wad".encode(), t.log.read_bytes())
+                t.send(b"\x11")
+                self.assertEqual(t.finish(), 0)
+
+    def test_equally_compatible_bases_keep_directory_precedence(self):
+        for folder in ("wads", "data/idrex/wads"):
+            game = self.home / folder / "freedoom2.wad"
+            game.parent.mkdir(parents=True)
+            game.symlink_to(WADS / game.name)
+        mod = self.home / "level.wad"
+        mod.write_bytes(struct.pack("<4sIIII8s", b"PWAD", 1, 12, 12, 0, b"MAP99"))
+        with Terminal(self.home, [GAME, "-file", mod, "-nosound"]) as t:
+            t.wait(lambda: b"I_InitGraphics: Auto-scaling" in t.log.read_bytes())
+            self.assertIn(str(self.home.resolve() / "wads/freedoom2.wad"), t.log.read_text())
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+
+    def test_missing_mod_does_not_launch_a_different_game(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-file", "absent.wad"]
+        with Terminal(self.home, args, log=False) as t:
+            t.pump(0.65)
+            if t.code is None:
+                t.send(b"\x11")
+            self.assertNotEqual(t.finish(), 0)
+            self.assertIn(b"absent.wad", t.output)
+
+    def test_no_status_suppresses_title_and_status_on_exit(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--no-status"]
+        with Terminal(self.home, args) as t:
+            t.wait(lambda: b"\x1b[?2026h" in t.output)
+            t.pump(0.35)
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+            self.assertFalse(b"\x1b]7501;" in t.output)
+            self.assertFalse(b"\x1b]2;" in t.output)
+
     def test_save_names_preserve_action_keys_and_spaces(self):
         self.save("save 1")
         self.assertEqual(self.titles(), [b"SAVE 1"])
@@ -244,6 +322,15 @@ class SaveTests(unittest.TestCase):
         self.save("1", 1)
         self.save("2", 2)
         self.assertEqual(self.titles(), [b"1", b"2"])
+        # Load the first game's slot again under a different name, after
+        # the second game used the same slot number.
+        moved = self.home / "renamed.wad"
+        moved.symlink_to(WADS / "freedoom1.wad")
+        with Terminal(self.home, [GAME, "-iwad", moved, "-nosound", "-loadgame", "0"]) as t:
+            t.wait(lambda: b"E1M1" in t.output and b"HP" in t.output)
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+        self.assertEqual(len(list((self.home / "data/idrex/saves").iterdir())), 2)
 
     def test_explicit_legacy_save_directory(self):
         self.save("one", extra=["--save-dir", ".savegame"])
@@ -262,6 +349,14 @@ class SaveTests(unittest.TestCase):
             path.write_bytes(struct.pack("<4sIIcII8s", b"PWAD", 1, 13, c.encode(), 12, 1, b"IDRTEST"))
             mods.append(path)
         self.save("1", extra=["-file", *mods])
+        # Multiple -file groups must select the same slots as the single form.
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound",
+                "-file", mods[0], "-file", mods[1]]
+        with Terminal(self.home, args) as t:
+            t.wait(lambda: b"I_InitGraphics: Auto-scaling" in t.log.read_bytes())
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+        self.assertEqual(len(list((self.home / "data/idrex/saves").iterdir())), 1)
         self.save("2", extra=["-file", *reversed(mods)])
         self.assertEqual(self.titles(), [b"1", b"2", b"OLD"])
         self.assertEqual(slot.read_bytes(), b"OLD".ljust(24, b"\0"))
