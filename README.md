@@ -82,7 +82,7 @@ idrex --audio-open
 
 `--audio-open` starts just the browser listener by default. If port 1994 is busy, it opens a free port. An explicit `--audio-ws-port` must be available. `--audio` requests both listeners and keeps either one running if the other port is busy. Set a port to zero to disable that listener. Use `--audio-pcm-port auto --audio-ws-port 0` for a native-only session with a free port. The startup log shows the selected port.
 
-Both receivers start with a 60 ms buffer and adjust between 40 and 160 ms. For a fixed target, pass `--buffer-ms 70` to the native client or turn off automatic adjustment in the browser. The native client retries interrupted streams. `--exit-on-eof` stops after an established stream ends. `--connect-timeout` bounds the wait for a complete packet at startup and on reconnection.
+Both receivers start with a 120 ms target. They increase it on late packets and reduce it as delivery settles, within a 40–160 ms range. For a fixed target, pass `--buffer-ms 70` to the native client or turn off automatic adjustment in the browser. The native client retries interrupted streams. `--exit-on-eof` stops after an established stream ends. `--connect-timeout` bounds the wait for a complete packet at startup and on reconnection.
 
 The mixer streams sound effects only. Audio can lag video on a congested tunnel. Lower `--fps` to limit video traffic if congestion persists. Safari may suspend a background tab on iOS. See [audio transport and buffering](docs/04_audio_streaming_and_sync.md) for protocol details and historical measurements.
 
@@ -94,7 +94,7 @@ make -j4                          # Build the binaries and fetch only the engine
 make -j4 test
 ```
 
-Tests use Python 3.9+, disposable terminals and homes, loopback sockets, and silent audio fixtures. Node.js and Lua enable the browser and launcher tests. Without both Freedoom IWADs the gameplay tests skip. Set `IDREX_TEST_WADS` to reuse a directory containing `freedoom1.wad` and `freedoom2.wad`. Native receiver tests run on macOS with output disabled.
+Tests use Python 3.9+, disposable terminals and homes, and loopback sockets. The C and browser tests replay captured packet timings without opening an audio device. Node.js and Lua enable the browser and launcher tests. Without both Freedoom IWADs the gameplay tests skip. Set `IDREX_TEST_WADS` to reuse a directory containing `freedoom1.wad` and `freedoom2.wad`. Native receiver tests run on macOS with output disabled.
 
 Run `make test-bundled` for title, level, save, and reload checks on all five games. Use `make test-maps` to save and reload every map in the bundle. Run `make -j4 release-check` for the regression suite with all five verified WADs, Node.js, and Lua. Use `./idrex --version` to identify the build and `make check-install` to compare the installed binaries and launcher with this checkout. See [release checks](docs/05_release_checks.md) for remote gameplay, audio, and commit verification.
 

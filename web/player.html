@@ -25,8 +25,8 @@ pre { font: 12px/1.5 ui-monospace, monospace; background: #181b22; border: 1px s
   <label><input id="auto" type="checkbox" checked> Adjust buffer automatically</label>
 </div>
 <div class="row">
-  <label for="buf">Buffer <span id="bufval">60</span> ms</label>
-  <input id="buf" type="range" min="40" max="160" value="60" disabled>
+  <label for="buf">Buffer <span id="bufval">120</span> ms</label>
+  <input id="buf" type="range" min="40" max="160" value="120" disabled>
 </div>
 <div class="row">
   <label for="vol">Volume <span id="volval">80</span>%</label>
@@ -34,6 +34,7 @@ pre { font: 12px/1.5 ui-monospace, monospace; background: #181b22; border: 1px s
 </div>
 <pre id="stats">Waiting to start…</pre>
 <script>
+const START_MS = 120, MAX_MS = 160, WINDOW = 50;
 const WORKLET_SRC = `
 class PcmRingProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -44,7 +45,8 @@ class PcmRingProcessor extends AudioWorkletProcessor {
     this.r = 0; this.w = 0; this.len = 0;
     this.frac = 0;
     this.playing = false;
-    this.targetFrames = Math.round(22050 * 0.060);
+    this.startAt = 0;
+    this.targetFrames = Math.round(22050 * ${START_MS} / 1000);
     this.gain = 0.8;
     this.underruns = 0; this.overruns = 0;
     this.reportCtr = 0;
@@ -53,10 +55,18 @@ class PcmRingProcessor extends AudioWorkletProcessor {
       if (m.type === 'reset') {
         this.r = this.w = this.len = this.frac = 0;
         this.playing = false;
+        this.startAt = 0;
+        this.reportCtr = 0;
       } else if (m.type === 'cfg') {
         this.targetFrames = Math.round(22050 * m.bufMs / 1000);
+        // Keep a fixed ceiling so playback can drain a burst after the target falls.
+        const limit = (m.auto ? ${MAX_MS} : m.bufMs) + 60;
+        this.maxFrames = Math.round(22050 * limit / 1000);
+        this.auto = m.auto;
         this.gain = m.gain;
       } else if (m.type === 'pcm') {
+        // Before first playback allow one more packet or one packet interval.
+        if (this.startAt !== null) this.startAt = currentFrame + Math.round(sampleRate * 0.020);
         const s = new Int16Array(m.buf);
         const frames = s.length >> 1;
         for (let i = 0; i < frames; i++) {
@@ -66,9 +76,8 @@ class PcmRingProcessor extends AudioWorkletProcessor {
           if (this.len < this.cap) { this.len++; }
           else { this.r = (this.r + 1) % this.cap; this.overruns++; }
         }
-        const maxFrames = this.targetFrames + Math.round(22050 * 0.060);
-        if (this.len > maxFrames) {
-          const drop = this.len - this.targetFrames;
+        if (this.len > this.maxFrames) {
+          const drop = this.len - (this.auto ? this.maxFrames : this.targetFrames);
           this.r = (this.r + drop) % this.cap;
           this.len -= drop;
           this.overruns += drop;
@@ -83,8 +92,13 @@ class PcmRingProcessor extends AudioWorkletProcessor {
     const correction = Math.max(-0.005, Math.min(0.005, deltaMs / 4000));
     const step = (22050 / sampleRate) * (1 + correction);
     if (!this.playing) {
-      if (this.len >= this.targetFrames) this.playing = true;
-      else { outL.fill(0); outR.fill(0); return true; }
+      const waiting = this.auto && this.startAt !== null &&
+                      currentFrame < this.startAt && this.len < this.targetFrames + 441;
+      if (this.len < this.targetFrames || waiting) {
+        outL.fill(0); outR.fill(0); return true;
+      }
+      this.startAt = null;
+      this.playing = true;
     }
     for (let i = 0; i < outL.length; i++) {
       if (this.len < 2) {
@@ -105,7 +119,7 @@ class PcmRingProcessor extends AudioWorkletProcessor {
         this.len--;
       }
     }
-    if (++this.reportCtr >= 40) {
+    if (!this.playing || ++this.reportCtr >= 40) {
       this.reportCtr = 0;
       this.port.postMessage({ bufMs: (this.len / 22050) * 1000, underruns: this.underruns, overruns: this.overruns });
     }
@@ -118,31 +132,16 @@ const byId = id => document.getElementById(id);
 const start = byId('start'), statusEl = byId('status'), stats = byId('stats');
 const buf = byId('buf'), vol = byId('vol'), auto = byId('auto');
 let ctx, node, socket, retryTimer, idleTimer;
-let retries = 0, calm = 0, target = 60;
-let wStats = { bufMs: 0, underruns: 0, overruns: 0 };
+let retries = 0, target = START_MS, wStats;
 
 function configure() {
   buf.disabled = auto.checked;
   if (auto.checked) buf.value = target;
   byId('bufval').textContent = buf.value;
   byId('volval').textContent = vol.value;
-  node?.port.postMessage({ type: 'cfg', bufMs: +buf.value, gain: +vol.value / 100 });
+  node?.port.postMessage({ type: 'cfg', auto: auto.checked, bufMs: +buf.value, gain: +vol.value / 100 });
 }
 buf.oninput = vol.oninput = auto.onchange = configure;
-
-// Same bounds and hysteresis as audio_jitter.h, measured at this client.
-function adapt(p95, underrun) {
-  if (!auto.checked) return;
-  const wanted = Math.min(160, 40 + 20 * Math.floor(p95 / 10));
-  if (underrun || wanted >= target) {
-    target = Math.min(160, Math.max(wanted, target + (underrun ? 20 : 0)));
-    calm = 0;
-  } else if (++calm >= 4) {
-    target -= 20;
-    calm = 0;
-  }
-  configure();
-}
 
 function stop(message) {
   clearTimeout(retryTimer);
@@ -160,9 +159,37 @@ function stop(message) {
 }
 
 function connect() {
+  wStats.bufMs = 0;
+  stats.textContent = 'Waiting for audio…';
+  target = START_MS;
+  configure();
   let lastTs = null, lastSeq = null, gaps = 0, jitter = [];
-  let previousUnderruns = wStats.underruns;
+  let previousUnderruns = 0, calm = 0, busy = false;
   let bytes = 0, packets = 0, since = performance.now();
+  // Late packets need headroom immediately, before adding a catch-up burst.
+  // Decrease only after four complete windows of lower demand.
+  function adapt(delay, underrun) {
+    if (!auto.checked) {
+      calm = 0;
+      busy = true;
+      return;
+    }
+    const previous = target;
+    const wanted = Math.min(MAX_MS, 40 + 20 * Math.floor(delay / 10));
+    if (underrun || wanted >= target) {
+      target = Math.min(MAX_MS, Math.max(wanted, target + (underrun ? 20 : 0)));
+      busy = true;
+      calm = 0;
+    }
+    if (jitter.length >= WINDOW) {
+      if (!busy && ++calm === 4) {
+        target -= 20;
+        calm = 0;
+      }
+      busy = false;
+    }
+    if (target !== previous) configure();
+  }
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   statusEl.textContent = retries ? 'Reconnecting…' : 'Connecting…';
   const ws = new WebSocket(scheme + '://' + location.host + '/ws');
@@ -190,13 +217,17 @@ function connect() {
   ws.onmessage = e => {
     if (!(e.data instanceof ArrayBuffer) || e.data.byteLength !== 8 + 441 * 4) return;
     watchdog();
-    if (lastTs === null) {
-      retries = calm = 0;
-      statusEl.textContent = 'Connected (' + ctx.sampleRate + ' Hz)';
-      since = performance.now();
-    }
     const now = performance.now();
-    if (lastTs !== null) jitter.push(Math.abs(now - lastTs - 20));
+    if (lastTs === null) {
+      retries = 0;
+      statusEl.textContent = 'Connected (' + ctx.sampleRate + ' Hz)';
+      since = now;
+    } else {
+      const delay = now - lastTs - 20;
+      jitter.push(Math.abs(delay));
+      adapt(Math.max(0, delay), wStats.underruns > previousUnderruns);
+    }
+    previousUnderruns = wStats.underruns;
     lastTs = now;
     const seq = new DataView(e.data).getUint32(0, true);
     if (lastSeq !== null) gaps += (seq - lastSeq - 1) >>> 0;
@@ -205,12 +236,10 @@ function connect() {
     bytes += e.data.byteLength;
     packets++;
     node.port.postMessage({ type: 'pcm', buf: pcm }, [pcm]);
-    if (jitter.length >= 50) {
+    if (jitter.length >= WINDOW) {
       const dt = Math.max(0.001, (now - since) / 1000);
       jitter.sort((a, b) => a - b);
       const p95 = jitter[Math.floor((jitter.length - 1) * 0.95)];
-      adapt(p95, wStats.underruns > previousUnderruns);
-      previousUnderruns = wStats.underruns;
       stats.textContent = [
         'Buffer ' + wStats.bufMs.toFixed(1) + ' ms',
         'Rate ' + (packets / dt).toFixed(1) + ' packets/s (' + (bytes / dt / 1024).toFixed(1) + ' KiB/s)',
@@ -240,9 +269,7 @@ start.onclick = async () => {
     node = new AudioWorkletNode(ctx, 'pcm-ring', { outputChannelCount: [2] });
     node.port.onmessage = e => { wStats = e.data; };
     node.connect(ctx.destination);
-    retries = calm = 0;
-    target = 60;
-    configure();
+    retries = 0;
     start.textContent = 'Stop Audio';
     start.disabled = false;
     connect();

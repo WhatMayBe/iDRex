@@ -32,6 +32,17 @@ python3 -B tests/smoke_rex.py --server myhost
 
 The [smoke test](../tests/smoke_rex.py) creates a temporary session and a private save directory. It checks the version and save path in the telemetry pane before playing. It starts E1M1, switches focus to the log and back, fires three times, and checks for 47 bullets in the saved player record. It changes to E1M2, restores E1M1 from the menu, and verifies that quitting closes both panes. It removes the temporary slot and session. To check a different server build deliberately, pass its exact version with `--version`.
 
+## Replaying audio timings
+
+`make test` runs the native playback code on a virtual 20 ms clock. With Node.js installed it also runs the embedded AudioWorklet with 128-frame callbacks at 48 kHz. Neither replay opens a sound device. To run just these tests from the checkout, use the following commands.
+
+```sh
+make build/test_core && build/test_core
+node tests/test_player.js
+```
+
+[The timing fixture](../tests/fixtures/pcm-arrivals.csv) contains four 30-second captures from two Macs running Rex 1.0.1. Each column lists elapsed milliseconds from the first complete PCM chunk, one row per 20 ms chunk. Equal times preserve packets delivered together. The file contains no audio. The first three captures include gaps of 123, 127, and 156 ms. Both players must render them without underruns or discarded frames. The stress capture includes a 348 ms gap, longer than the queue. The tests bound the interruptions and discarded audio, then require a return to a 40 ms target without further losses during 40 seconds of steady delivery.
+
 ## Concurrent native audio
 
 On a Mac with an output device, run `IDREX_TEST_COREAUDIO=1 make -j4 release-check` to include a silent hardware test. It feeds two receivers at the normal packet rate, stops one early, and checks both reports for lost frames and underruns. Leave the variable unset for headless builds.

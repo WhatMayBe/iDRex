@@ -28,21 +28,25 @@ A slow client can miss a chunk when the socket accepts no bytes. A partial audio
 
 | Behavior | Native macOS | Browser |
 | --- | --- | --- |
-| Source | [idrex_audio.c](../src/idrex_audio.c) | [player.html](../web/player.html), embedded by the Makefile |
+| Source | [idrex_audio.c](../src/idrex_audio.c) and [audio_playback.c](../src/audio_playback.c) | [player.html](../web/player.html), embedded by the Makefile |
 | Output | CoreAudio with three 20 ms AudioQueue buffers | AudioWorklet with linear interpolation to the browser's sample rate |
 | Start | `idrex_audio --port 1993` | `idrex --audio-open`, then click **Start Audio** |
 | Manual buffer | `--buffer-ms N` from 20 to 500 ms | Disable automatic adjustment and select 40 to 160 ms |
 | Diagnostics | `--no-output` measures transport without opening an audio device. `--duration N` limits the run. | The player shows buffer depth, packet rate, jitter, gaps, underruns, and overruns. |
 
-Both receivers start in automatic mode at 60 ms. Every 50 arrival intervals, each receiver estimates the 95th percentile of absolute deviation from 20 ms. The target starts at 40 ms for low jitter and increases by 20 ms for each additional 10 ms of measured jitter, up to 160 ms. Underruns also increase the target. Four calm windows allow a reduction of 20 ms. See [audio_jitter.h](../src/audio_jitter.h) and the browser's `adapt` function.
+Both receivers start in automatic mode with a **120 ms target**. Six 20 ms packets normally arrive over just 100 ms. For the first playback on each connection, the receiver fills to its target and waits for one more packet or 20 ms, whichever comes first. Manual playback and refills after an underrun start as soon as the target is full.
+
+[The native policy](../src/audio_jitter.h) and the browser's `adapt` function respond to each late arrival before queuing its samples. Each full 10 ms beyond the expected 20 ms interval calls for another 20 ms above the 40 ms minimum, up to 160 ms. An underrun requests at least one step up, subject to the same ceiling. Early catch-up packets never raise the target. Four consecutive windows of 50 intervals with lower demand and no underruns let the target fall by 20 ms. The reported jitter percentiles still describe absolute timing deviations. A small percentile can hide a gap long enough to drain the queue.
 
 The native receiver starts its CoreAudio queue before connecting and reports how long startup took. Starting the device can take longer than the entire jitter buffer. The queue plays silence until enough samples arrive. It stays active during connection retries, so use `--connect-timeout` to bound the wait. Callbacks returning buffers during shutdown do not count as playback underruns. With `--no-output`, the receiver skips device setup entirely.
 
-Playback waits for the target on startup and after an underrun. During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Excessive bursts discard old samples when the queue exceeds the target by 60 ms. The buffer target describes only the receiving queue. Mixing, tunnel traffic, and device scheduling add latency. Reducing video traffic with `--fps 25` can help on a congested link.
+During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Automatic playback keeps at most 220 ms of audio and discards only the oldest samples above that limit. This lets the queue drain gradually when the target falls. Gaps longer than the available audio can still interrupt playback. Manual mode trims back to the selected target if the queue exceeds it by more than 60 ms.
+
+The buffer target describes only the receiving queue. Mixing, tunnel traffic, and device scheduling add latency. Reducing video traffic with `--fps 25` can help on a congested link.
 
 ## Recovery and lifetime
 
-The native client retries by default. `--connect-timeout N` limits how long it waits for the first complete packet of a new stream. The default is unlimited, or 15 seconds with `--exit-on-eof`. An established stream with no complete packet for five seconds is treated as disconnected. A partial packet and buffered audio from an old connection are discarded during recovery. `--exit-on-eof` stops the receiver after the established stream ends.
+The native client retries by default. `--connect-timeout N` limits how long it waits for the first complete packet of a new stream. The default is unlimited, or 15 seconds with `--exit-on-eof`. An established stream with no complete packet for five seconds is treated as disconnected. On reconnection both receivers discard the previous stream’s buffered audio and restart adaptation. The native client also discards any partial packet. `--exit-on-eof` stops the receiver after the established stream ends.
 
 The browser starts a five-second watchdog for complete packets and retries a disconnected socket up to six times, with delays from 250 ms to four seconds. A valid packet clears the retry count. Stop and page exit cancel pending timers, close the socket, and release the audio context. Safari may suspend playback when a tab moves into the background.
 
