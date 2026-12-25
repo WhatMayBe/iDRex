@@ -21,6 +21,22 @@ static volatile sig_atomic_t g_resized = 0;
 static volatile sig_atomic_t g_shutting_down = 0;
 static rex_tty_size_t g_cached_size = {80, 24, 0, 0};
 static char g_telemetry_path[128] = "";
+static char g_error[1088];
+
+/* One in-flight transfer. A partial Kitty command cannot be replaced by
+ * another frame or interrupted by a title/status escape. */
+static struct {
+    uint8_t *bytes;
+    size_t capacity, sent, length, frame_end;
+    uint64_t frame_done_us;
+    int failed;
+} output;
+
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000;
+}
 
 /*
  * Escape sequences sent to enter and exit "game mode" on /dev/tty:
@@ -39,9 +55,10 @@ static char g_telemetry_path[128] = "";
 static const char k_enter_seq[] =
     "\x1b[?1049h"
     "\x1b[?25l"
-    "\x1b[>11u"
+    "\x1b[>11u\x1b[?u"
     "\x1b[2J\x1b[H";
 
+static const char k_cancel_seq[] = "\x18\x1b\\\x1b[?2026l\x1b[0m";
 static const char k_exit_seq[] =
     "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
     "\x1b]7501;state=done:app=idrex\x1b\\"
@@ -55,7 +72,13 @@ static void handle_sigwinch(int sig) {
 }
 
 static void handle_fatal_signal(int sig) {
-    rex_tty_shutdown();
+    /* No allocation, stdio or potentially long drains from a signal handler. */
+    if (g_tty_fd >= 0) {
+        write(g_tty_fd, k_cancel_seq, sizeof(k_cancel_seq) - 1);
+        write(g_tty_fd, k_exit_seq, sizeof(k_exit_seq) - 1);
+        if (g_termios_saved) tcsetattr(g_tty_fd, TCSANOW, &g_orig_termios);
+    }
+    if (*g_telemetry_path) unlink(g_telemetry_path);
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -222,8 +245,9 @@ int rex_tty_init(void) {
 
     /* Make tty_fd non-blocking for input polling and pre-frame backpressure. */
     int flags = fcntl(g_tty_fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(g_tty_fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || fcntl(g_tty_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        rex_tty_shutdown();
+        return -1;
     }
 
     query_winsize();
@@ -248,12 +272,17 @@ int rex_tty_init(void) {
     g_shutting_down = 0;
     atexit(rex_tty_shutdown);
 
-    if (rex_tty_write_all(k_enter_seq, sizeof(k_enter_seq) - 1) != 0) {
+    if (rex_tty_control(k_enter_seq, sizeof(k_enter_seq) - 1) != 0 ||
+        !rex_tty_drain(100)) {
         rex_tty_shutdown();
         return -1;
     }
 
     return 0;
+}
+
+void rex_tty_set_error(const char *message) {
+    snprintf(g_error, sizeof(g_error), "idrex: %s\n", message);
 }
 
 void rex_tty_shutdown(void) {
@@ -262,12 +291,16 @@ void rex_tty_shutdown(void) {
 
     if (g_tty_fd >= 0) {
         if (g_initialized) {
+            if (!rex_tty_drain(100)) {
+                write_best_effort(g_tty_fd, k_cancel_seq, sizeof(k_cancel_seq) - 1);
+            }
             write_best_effort(g_tty_fd, k_exit_seq, sizeof(k_exit_seq) - 1);
         }
         if (g_termios_saved) {
             tcsetattr(g_tty_fd, TCSANOW, &g_orig_termios);
             g_termios_saved = 0;
         }
+        if (*g_error) write_best_effort(g_tty_fd, g_error, strlen(g_error));
         close(g_tty_fd);
         g_tty_fd = -1;
     }
@@ -275,6 +308,9 @@ void rex_tty_shutdown(void) {
         unlink(g_telemetry_path);
         g_telemetry_path[0] = '\0';
     }
+    free(output.bytes);
+    memset(&output, 0, sizeof(output));
+    g_error[0] = 0;
     g_initialized = 0;
 }
 
@@ -302,32 +338,94 @@ int rex_tty_consume_resize(rex_tty_size_t *out_size) {
     return 1;
 }
 
-int rex_tty_can_write(void) {
-    return wait_writable(g_tty_fd, 0) == 1 ? 1 : 0;
-}
-
-int rex_tty_write_all(const void *buf, size_t len) {
-    if (g_tty_fd < 0) return -1;
-    const uint8_t *ptr = (const uint8_t *)buf;
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = write(g_tty_fd, ptr + sent, len - sent);
+/* No waits in the game/input path. Only spend time draining during a
+ * sleep the engine was already going to take, or at startup/teardown. */
+static void pump(void) {
+    while (!output.failed && output.sent < output.length) {
+        ssize_t n = write(g_tty_fd, output.bytes + output.sent, output.length - output.sent);
         if (n > 0) {
-            sent += (size_t)n;
+            output.sent += (size_t)n;
+            if (output.frame_end && output.sent >= output.frame_end && !output.frame_done_us) {
+                output.frame_done_us = now_us();
+            }
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            int rc = wait_writable(g_tty_fd, 50);
-            if (rc < 0) return -1;
+            return;
         } else {
-            return -1;
+            output.failed = 1;
+            return;
         }
     }
+    if (output.sent == output.length) {
+        output.sent = output.length = output.frame_end = 0;
+    }
+}
+
+int rex_tty_drain(unsigned ms) {
+    uint64_t end = now_us() + (uint64_t)ms * 1000;
+    for (;;) {
+        pump();
+        if (output.failed) return 0;
+        if (!output.length) return 1;
+        uint64_t now = now_us();
+        if (now >= end || wait_writable(g_tty_fd, (int)((end - now + 999) / 1000)) <= 0) {
+            return 0;
+        }
+    }
+}
+
+void rex_tty_sleep(unsigned ms) {
+    if (!ms) return;
+    uint64_t start = now_us();
+    if (output.length) rex_tty_drain(ms);
+    uint64_t elapsed = now_us() - start;
+    if (elapsed < (uint64_t)ms * 1000) usleep((useconds_t)((uint64_t)ms * 1000 - elapsed));
+}
+
+int rex_tty_can_write(void) {
+    pump();
+    return !output.failed && !output.length && wait_writable(g_tty_fd, 0) == 1;
+}
+
+static int append(const void *buf, size_t len) {
+    if (g_tty_fd < 0 || output.failed || len > SIZE_MAX - output.length) return -1;
+    size_t needed = output.length + len;
+    if (needed > output.capacity) {
+        size_t cap = needed + 4096;
+        if (cap < needed) return -1;
+        uint8_t *p = realloc(output.bytes, cap);
+        if (!p) return -1;
+        output.bytes = p;
+        output.capacity = cap;
+    }
+    memcpy(output.bytes + output.length, buf, len);
+    output.length = needed;
     return 0;
 }
 
+int rex_tty_submit_frame(const void *buf, size_t len) {
+    if (output.length || append(buf, len) != 0) return -1;
+    output.frame_end = len;
+    output.frame_done_us = 0;
+    pump();
+    return output.failed ? -1 : 0;
+}
+
+uint64_t rex_tty_frame_done_us(void) {
+    pump();
+    return output.frame_done_us;
+}
+
+int rex_tty_control(const void *buf, size_t len) {
+    pump();
+    /* Bound control traffic too. The caller can retry the latest status. */
+    if (len > 1024 || output.length - output.frame_end > 1024 - len) return -1;
+    if (append(buf, len) != 0) return -1;
+    pump();
+    return output.failed ? -1 : 0;
+}
+
 uint64_t rex_tty_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+    return now_us() / 1000;
 }

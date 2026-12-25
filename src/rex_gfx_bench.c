@@ -1,4 +1,5 @@
 #include "doomkeys.h"
+#include "frame_pacer.h"
 #include "kitty_gfx.h"
 #include "kitty_input.h"
 #include "rex_status.h"
@@ -205,13 +206,8 @@ int main(int argc, char **argv) {
     uint32_t frame_num = 0;
     uint64_t start_ms = rex_tty_now_ms();
     uint64_t last_report_ms = start_ms;
-    uint64_t sum_payload_bytes = 0;
-    uint64_t sum_wire_bytes = 0;
-    uint64_t measured_frames = 0;
     int last_draw_cols = 0, last_draw_rows = 0, last_origin_col = 0, last_origin_row = 0;
-    uint64_t next_frame_ms = start_ms;
-    uint64_t frame_interval_ms = (uint64_t)(1000 / target_fps);
-    if (frame_interval_ms == 0) frame_interval_ms = 1;
+    frame_pacer_t pacer = {0};
 
     while (!kitty_input_quit_requested()) {
         uint64_t now = rex_tty_now_ms();
@@ -230,11 +226,10 @@ int main(int argc, char **argv) {
             if (pressed && dk == KEY_ESCAPE) goto done;
         }
 
-        if (!burst_mode && now < next_frame_ms) {
-            usleep(1000);
+        if (!burst_mode && !frame_due(&pacer, now, (unsigned)target_fps, 0)) {
+            rex_tty_sleep(1);
             continue;
         }
-        next_frame_ms = now + frame_interval_ms;
 
         if (g_move_up)    box_y -= 3;
         if (g_move_down)  box_y += 3;
@@ -245,14 +240,12 @@ int main(int argc, char **argv) {
         if (box_x > BENCH_W - 24) box_x = BENCH_W - 24;
         if (box_y > BENCH_H - 24) box_y = BENCH_H - 24;
 
+        if (burst_mode && !rex_tty_drain(1)) continue;
         int force_redraw = rex_tty_consume_resize(&sz);
         render_test_frame(fb, frame_num++, box_x, box_y);
         int sent = kitty_gfx_draw_frame(gfx, fb, &sz, force_redraw);
         if (sent > 0) {
             kitty_gfx_stats_t st = kitty_gfx_get_stats(gfx);
-            sum_payload_bytes += st.last_payload_bytes;
-            sum_wire_bytes += st.last_wire_bytes;
-            measured_frames++;
             if (rex_tty_log_enabled() &&
                 (st.draw_cols != last_draw_cols || st.draw_rows != last_draw_rows ||
                  st.origin_col != last_origin_col || st.origin_row != last_origin_row)) {
@@ -351,10 +344,14 @@ int main(int argc, char **argv) {
 
 done:
     {
+        rex_tty_drain(100);
         uint64_t elapsed_ms = rex_tty_now_ms() - start_ms;
         if (elapsed_ms == 0) elapsed_ms = 1;
         kitty_gfx_stats_t st = kitty_gfx_get_stats(gfx);
         double avg_fps = (double)st.frames_sent * 1000.0 / (double)elapsed_ms;
+        uint64_t measured_frames = st.frames_sent;
+        uint64_t sum_wire_bytes = st.total_wire_bytes;
+        uint64_t sum_payload_bytes = st.total_payload_bytes;
         double avg_payload_kb = measured_frames ? (double)sum_payload_bytes / (double)measured_frames / 1024.0 : 0.0;
         double avg_wire_kb = measured_frames ? (double)sum_wire_bytes / (double)measured_frames / 1024.0 : 0.0;
         double mbps = (double)sum_wire_bytes / ((double)elapsed_ms / 1000.0) / (1024.0 * 1024.0);

@@ -76,6 +76,7 @@ struct kitty_gfx_renderer {
     uint64_t prev_hash;
     int has_prev_hash;
     int need_initial_clear;
+    uint64_t pending_start_us, pending_submit_us;
 };
 
 static void compute_placement(
@@ -171,31 +172,40 @@ void kitty_gfx_destroy(kitty_gfx_renderer_t *r) {
     free(r);
 }
 
-static void record_frame_timing(
-    kitty_gfx_renderer_t *r,
-    size_t payload_len,
-    size_t wire_len,
-    uint64_t t_start,
-    uint64_t t_wr_start,
-    uint64_t t_wr_end
-) {
-    uint64_t enc_us = (t_wr_start >= t_start) ? (t_wr_start - t_start) : 0;
-    uint64_t wr_us = (t_wr_end >= t_wr_start) ? (t_wr_end - t_wr_start) : 0;
-    uint64_t tot_us = (t_wr_end >= t_start) ? (t_wr_end - t_start) : 0;
-
+/* Account only complete frames. Include delayed writes in measured latency,
+ * even if the game loop ran several more ticks while the PTY drained. */
+static void collect_delivery(kitty_gfx_renderer_t *r) {
+    if (!r->pending_submit_us) return;
+    uint64_t end = rex_tty_frame_done_us();
+    if (!end) return;
+    uint64_t enc_us = r->pending_submit_us - r->pending_start_us;
+    uint64_t wr_us = end - r->pending_submit_us;
+    uint64_t tot_us = end - r->pending_start_us;
+    r->pending_submit_us = 0;
     r->stats.frames_sent++;
+    r->stats.total_payload_bytes += r->stats.last_payload_bytes;
+    r->stats.total_wire_bytes += r->stats.last_wire_bytes;
     r->stats.total_encode_us += enc_us;
     r->stats.total_write_us += wr_us;
     if (tot_us > r->stats.max_frame_us) r->stats.max_frame_us = tot_us;
-    r->stats.last_payload_bytes = payload_len;
-    r->stats.last_wire_bytes = wire_len;
 
     r->interval.sent++;
-    r->interval.payload_bytes += (uint64_t)payload_len;
-    r->interval.wire_bytes += (uint64_t)wire_len;
+    r->interval.payload_bytes += r->stats.last_payload_bytes;
+    r->interval.wire_bytes += r->stats.last_wire_bytes;
     r->interval.encode_us += enc_us;
     r->interval.write_us += wr_us;
     if (tot_us > r->interval.max_frame_us) r->interval.max_frame_us = tot_us;
+}
+
+static int submit_frame(kitty_gfx_renderer_t *r, size_t payload, size_t wire, uint64_t start) {
+    uint64_t submit = now_us();
+    if (rex_tty_submit_frame(r->out_buf, wire) != 0) return -1;
+    r->pending_start_us = start;
+    r->pending_submit_us = submit;
+    r->stats.last_payload_bytes = payload;
+    r->stats.last_wire_bytes = wire;
+    collect_delivery(r);
+    return 1;
 }
 
 static int draw_halfblock(
@@ -219,7 +229,6 @@ static int draw_halfblock(
     p += sprintf(p, "\x1b[?2026h"); /* Begin synchronized update */
     if (force_redraw || r->need_initial_clear) {
         p += sprintf(p, "\x1b[0m\x1b[2J");
-        r->need_initial_clear = 0;
     }
 
     int src_w = r->cfg.width;
@@ -266,13 +275,7 @@ static int draw_halfblock(
 
     p += sprintf(p, "\x1b[0m\x1b[?2026l"); /* Reset colors & end sync update */
 
-    size_t wire_len = (size_t)(p - r->out_buf);
-    uint64_t t_wr_start = now_us();
-    if (rex_tty_write_all(r->out_buf, wire_len) != 0) return -1;
-    uint64_t t_wr_end = now_us();
-
-    record_frame_timing(r, r->rgb24_len, wire_len, t_start, t_wr_start, t_wr_end);
-    return 1;
+    return submit_frame(r, r->rgb24_len, (size_t)(p - r->out_buf), t_start);
 }
 
 static int draw_kitty(
@@ -314,7 +317,6 @@ static int draw_kitty(
     if (force_redraw || r->need_initial_clear) {
         /* Clear old border cells and remove any prior placement on resize. */
         p += sprintf(p, "\x1b[2J\x1b_Ga=d,d=i,i=%d,q=2\x1b\\", KITTY_IMAGE_ID);
-        r->need_initial_clear = 0;
     }
 
     p += sprintf(p, "\x1b[%d;%dH", origin_row, origin_col);
@@ -366,13 +368,7 @@ static int draw_kitty(
 
     p += sprintf(p, "\x1b[?2026l");
 
-    size_t wire_len = (size_t)(p - r->out_buf);
-    uint64_t t_wr_start = now_us();
-    if (rex_tty_write_all(r->out_buf, wire_len) != 0) return -1;
-    uint64_t t_wr_end = now_us();
-
-    record_frame_timing(r, payload_len, wire_len, t_start, t_wr_start, t_wr_end);
-    return 1;
+    return submit_frame(r, payload_len, (size_t)(p - r->out_buf), t_start);
 }
 
 int kitty_gfx_draw_frame(
@@ -382,7 +378,12 @@ int kitty_gfx_draw_frame(
     int force_redraw
 ) {
     if (!r || !xrgb_pixels || !tty_size) return -1;
+    collect_delivery(r);
     uint64_t t_start = now_us();
+
+    /* Keep a resize pending through backpressure, even on static screens. */
+    if (force_redraw) r->need_initial_clear = 1;
+    force_redraw = r->need_initial_clear;
 
     /* Pack 0x00RRGGBB (4 bytes/px) down to RGB24 (3 bytes/px). */
     size_t pixel_count = (size_t)r->cfg.width * (size_t)r->cfg.height;
@@ -404,7 +405,7 @@ int kitty_gfx_draw_frame(
     }
 
     /* Drop frame if the PTY cannot accept data right now (avoid buffering lag). */
-    if (!rex_tty_can_write()) {
+    if (r->pending_submit_us || !rex_tty_can_write()) {
         r->stats.frames_dropped++;
         r->interval.dropped++;
         return 0;
@@ -414,18 +415,20 @@ int kitty_gfx_draw_frame(
                  ? draw_halfblock(r, tty_size, force_redraw, t_start)
                  : draw_kitty(r, tty_size, force_redraw, t_start);
     if (rc > 0) {
+        r->need_initial_clear = 0;
         r->prev_hash = hash;
         r->has_prev_hash = 1;
     }
     return rc;
 }
 
-kitty_gfx_stats_t kitty_gfx_get_stats(const kitty_gfx_renderer_t *r) {
+kitty_gfx_stats_t kitty_gfx_get_stats(kitty_gfx_renderer_t *r) {
     if (!r) {
         kitty_gfx_stats_t zero;
         memset(&zero, 0, sizeof(zero));
         return zero;
     }
+    collect_delivery(r);
     return r->stats;
 }
 
@@ -433,6 +436,7 @@ kitty_gfx_interval_t kitty_gfx_take_interval(kitty_gfx_renderer_t *r) {
     kitty_gfx_interval_t zero;
     memset(&zero, 0, sizeof(zero));
     if (!r) return zero;
+    collect_delivery(r);
     kitty_gfx_interval_t snap = r->interval;
     r->interval = zero;
     return snap;

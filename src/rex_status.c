@@ -74,8 +74,8 @@ void rex_status_update(int tty_fd, const char *state, int progress_0_to_100, con
         );
     }
 
-    if (seq_len > 0 && (size_t)seq_len < sizeof(seq)) {
-        rex_tty_write_all(seq, (size_t)seq_len);
+    if (seq_len > 0 && (size_t)seq_len < sizeof(seq) &&
+        rex_tty_control(seq, (size_t)seq_len) == 0) {
         g_last_emit_ms = now;
         strncpy(g_last_state, state, sizeof(g_last_state) - 1);
         g_last_state[sizeof(g_last_state) - 1] = '\0';

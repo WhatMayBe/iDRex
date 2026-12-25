@@ -1,0 +1,197 @@
+/* A pipe and a manual clock let us split terminal input at every byte. */
+#include "doomkeys.h"
+#include "frame_pacer.h"
+#include "kitty_gfx.h"
+#include "kitty_input.h"
+#include "rex_tty.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static int fds[2], failures, writable = 1;
+static uint64_t now = 2000;
+static char wire[256 * 1024];
+
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; \
+} } while (0)
+
+int rex_tty_fd(void) { return fds[0]; }
+uint64_t rex_tty_now_ms(void) { return now; }
+int rex_tty_can_write(void) { return writable; }
+uint64_t rex_tty_frame_done_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+int rex_tty_submit_frame(const void *buf, size_t len) {
+    if (len >= sizeof(wire)) abort();
+    memcpy(wire, buf, len);
+    wire[len] = 0;
+    return 0;
+}
+
+static void feed_n(const char *bytes, size_t n) {
+    if (n && write(fds[1], bytes, n) != (ssize_t)n) abort();
+    kitty_input_poll();
+}
+
+static void feed(const char *s) { feed_n(s, strlen(s)); }
+
+static int event(int expected, unsigned char key) {
+    int pressed;
+    unsigned char got;
+    return kitty_input_pop(&pressed, &got) && pressed == expected && got == key;
+}
+
+static int empty(void) {
+    int pressed;
+    unsigned char key;
+    return !kitty_input_pop(&pressed, &key);
+}
+
+static void test_keyboard(void) {
+    const char *key = "\033[119;1:1u";
+    for (size_t i = 0; i < strlen(key); i++) {
+        kitty_input_init();
+        feed_n(key, i);
+        CHECK(empty());
+        now++;
+        feed(key + i);
+        feed("\033[119;1:2u\033[119;1:3u");
+        CHECK(event(1, KEY_UPARROW));
+        CHECK(event(0, KEY_UPARROW));
+        CHECK(empty());
+    }
+
+    kitty_input_init();
+    feed("\033[119u\033[A\033[119;1:3u");
+    CHECK(event(1, KEY_UPARROW));
+    now += 500;
+    feed("");
+    CHECK(empty());
+    feed("\033[1;1:3A");
+    CHECK(event(0, KEY_UPARROW));
+    CHECK(empty());
+
+    kitty_input_init();
+    feed("\033");
+    CHECK(empty());
+    now += 80;
+    feed("");
+    CHECK(event(1, KEY_ESCAPE));
+    now += 150;
+    feed("");
+    CHECK(event(0, KEY_ESCAPE));
+
+    kitty_input_init();
+    feed("\033[A\033OD");
+    CHECK(event(1, KEY_UPARROW));
+    CHECK(event(1, KEY_LEFTARROW));
+    now += 150;
+    feed("");
+    CHECK(event(0, KEY_UPARROW));
+    CHECK(event(0, KEY_LEFTARROW));
+    CHECK(empty());
+    /* A press explicitly tagged :1 is enough to recognize Kitty, even if it
+     * arrives before a response to our keyboard mode query. */
+    kitty_input_init();
+    feed("\033[1;1:1D");
+    CHECK(event(1, KEY_LEFTARROW));
+    now += 500;
+    feed("");
+    CHECK(empty());
+    feed("\033[1;1:3D");
+    CHECK(event(0, KEY_LEFTARROW));
+    feed("\033[113;5u");
+    CHECK(kitty_input_quit_requested());
+}
+
+static void test_text(void) {
+    kitty_input_init();
+    feed("\033[119u\033[119;1:3u\033[97u\033[97;1:3u");
+    CHECK(event(1, KEY_UPARROW));
+    kitty_input_set_text_mode(1);
+    CHECK(event(0, KEY_UPARROW));
+    CHECK(event(1, 'a'));
+    kitty_input_set_text_mode(0);
+    CHECK(event(0, 'a'));
+    CHECK(empty());
+
+    kitty_input_set_text_mode(1);
+    feed("ee ");
+    CHECK(event(1, 'e'));
+    CHECK(event(0, 'e'));
+    CHECK(event(1, 'e'));
+    CHECK(event(1, ' '));
+    now += 150;
+    feed("");
+    CHECK(event(0, 'e'));
+    CHECK(event(0, ' '));
+    CHECK(empty());
+}
+
+static void test_pacing(void) {
+    /* Each tick delivers an old frame, then a new one. The first may be
+     * early or late. A duplicate must never spend the next deadline. */
+    frame_pacer_t game = {0};
+    for (unsigned tick = 0; tick < 350; tick++) {
+        unsigned ms = 100 + (tick * 1000 + 34) / 35;
+        frame_pacer_t duplicate = game;
+        game_frame_due(&duplicate, ms, 35, 0);
+        CHECK(game_frame_due(&game, ms + tick % 6, 35, 0));
+        CHECK(!game_frame_due(&game, ms + 7, 35, 0));
+    }
+
+    /* A 35 Hz engine provides a draw opportunity every 28 or 29 ms. */
+    for (unsigned int fps = 1; fps <= 35; fps++) {
+        frame_pacer_t p = {0};
+        unsigned count = 0;
+        for (unsigned tick = 0; tick < 350; tick++) {
+            count += frame_due(&p, (tick * 1000 + 34) / 35, fps, 0);
+        }
+        CHECK(count == fps * 10);
+        CHECK(frame_due(&p, 60000, fps, 0));
+        CHECK(!frame_due(&p, 60001, fps, 0));
+        CHECK(frame_due(&p, 60001, fps, 1));
+        CHECK(!frame_due(&p, 60002, fps, 0));
+    }
+}
+
+static void test_resize(int halfblock) {
+    kitty_gfx_config_t cfg = {2, 2, 1, halfblock};
+    kitty_gfx_renderer_t *r = kitty_gfx_create(&cfg);
+    const uint32_t pixels[] = {0, 23, 42, 100};
+    rex_tty_size_t old = {80, 24, 0, 0}, resized = {120, 40, 0, 0};
+    CHECK(kitty_gfx_draw_frame(r, pixels, &old, 0) == 1);
+    CHECK(kitty_gfx_draw_frame(r, pixels, &old, 0) == 0);
+    writable = 0;
+    CHECK(kitty_gfx_draw_frame(r, pixels, &resized, 1) == 0);
+    writable = 1;
+    CHECK(kitty_gfx_draw_frame(r, pixels, &resized, 0) == 1);
+    CHECK(strstr(wire, "\033[2J") != NULL);
+    CHECK(strstr(wire, "\033[?2026l") != NULL);
+    CHECK(kitty_gfx_get_stats(r).draw_rows == 40);
+    CHECK(kitty_gfx_draw_frame(r, pixels, &resized, 0) == 0);
+    kitty_gfx_interval_t iv = kitty_gfx_take_interval(r);
+    CHECK(iv.sent == 2 && iv.skipped == 2 && iv.dropped == 1);
+    kitty_gfx_destroy(r);
+}
+
+int main(void) {
+    if (pipe(fds) || fcntl(fds[0], F_SETFL, O_NONBLOCK)) return 1;
+    test_keyboard();
+    test_text();
+    test_pacing();
+    test_resize(0);
+    test_resize(1);
+    close(fds[0]);
+    close(fds[1]);
+    if (failures) return 1;
+    puts("Core regression tests passed");
+    return 0;
+}

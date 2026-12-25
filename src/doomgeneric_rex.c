@@ -1,5 +1,7 @@
 #include "doomgeneric.h"
 #include "doomstat.h"
+#include "frame_pacer.h"
+#include "i_system.h"
 #include "kitty_gfx.h"
 #include "kitty_input.h"
 #include "rex_audio_srv.h"
@@ -10,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +37,7 @@ static int g_audio_ws_port = REX_AUDIO_DEFAULT_WS_PORT;
 static kitty_gfx_renderer_t *g_gfx = NULL;
 static uint64_t g_start_ms = 0;
 static uint64_t g_last_log_ms = 0;
-static uint64_t g_next_frame_ms = 0;
+static frame_pacer_t g_pacer;
 static double g_last_fps = 0.0;
 static char g_game_title[128] = "";
 static char g_last_osc_title[192] = "";
@@ -106,9 +109,9 @@ static void format_game_state(
     if (out_state) *out_state = state;
 }
 
-static void update_window_title(uint64_t now_ms, int force) {
+static void update_window_title(uint64_t now_ms) {
     if (rex_tty_fd() < 0) return;
-    if (!force && now_ms - g_last_title_ms < 250) return;
+    if (now_ms - g_last_title_ms < 250) return;
 
     char summary[160];
     format_game_state(summary, sizeof(summary), NULL, NULL);
@@ -120,14 +123,12 @@ static void update_window_title(uint64_t now_ms, int force) {
         return;
     }
 
-    strncpy(g_last_osc_title, title, sizeof(g_last_osc_title) - 1);
-    g_last_osc_title[sizeof(g_last_osc_title) - 1] = '\0';
     g_last_title_ms = now_ms;
 
     char esc[256];
     int n = snprintf(esc, sizeof(esc), "\x1b]2;%s\x07", title);
-    if (n > 0 && (size_t)n < sizeof(esc)) {
-        rex_tty_write_all(esc, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(esc) && rex_tty_control(esc, (size_t)n) == 0) {
+        snprintf(g_last_osc_title, sizeof(g_last_osc_title), "%s", title);
     }
 }
 
@@ -172,7 +173,6 @@ void DG_Init(void) {
 
     g_start_ms = rex_tty_now_ms();
     g_last_log_ms = g_start_ms;
-    g_next_frame_ms = g_start_ms;
 
     rex_tty_size_t sz = rex_tty_get_size();
     if (rex_tty_log_enabled()) {
@@ -194,8 +194,6 @@ void DG_Init(void) {
             sz.ypixel
         );
     }
-
-    emit_doom_status(0.0);
 }
 
 void DG_DrawFrame(void) {
@@ -209,17 +207,12 @@ void DG_DrawFrame(void) {
     }
 
     /* Optional FPS cap (useful for reducing bandwidth over slow/mobile links). */
-    if (!force_redraw && g_target_fps > 0 && now < g_next_frame_ms) {
-        return;
-    }
-    if (g_target_fps > 0) {
-        uint64_t interval_ms = (uint64_t)(1000 / g_target_fps);
-        if (interval_ms == 0) interval_ms = 1;
-        g_next_frame_ms = now + interval_ms;
-    }
+    frame_pacer_t candidate = g_pacer;
+    if (!game_frame_due(&candidate, now, (unsigned)g_target_fps, force_redraw)) return;
 
-    if (g_gfx && DG_ScreenBuffer) {
-        kitty_gfx_draw_frame(g_gfx, (const uint32_t *)DG_ScreenBuffer, &sz, force_redraw);
+    if (g_gfx && DG_ScreenBuffer &&
+        kitty_gfx_draw_frame(g_gfx, (const uint32_t *)DG_ScreenBuffer, &sz, force_redraw) > 0) {
+        g_pacer = candidate;
     }
 
     if (now - g_last_log_ms >= 1000) {
@@ -275,14 +268,12 @@ void DG_DrawFrame(void) {
     }
 
     /* Rate-limited internally (~4 Hz titlebar, ~2 Hz OSC 7501 status). */
-    update_window_title(now, 0);
+    update_window_title(now);
     emit_doom_status(g_last_fps);
 }
 
 void DG_SleepMs(uint32_t ms) {
-    if (ms > 0) {
-        usleep((useconds_t)ms * 1000U);
-    }
+    rex_tty_sleep(ms);
 }
 
 uint32_t DG_GetTicksMs(void) {
@@ -290,6 +281,10 @@ uint32_t DG_GetTicksMs(void) {
 }
 
 int DG_GetKey(int *pressed, unsigned char *key) {
+    /* Doom changes these while consuming events. Map queued keys at delivery. */
+    extern int saveStringEnter;
+    extern boolean chat_on;
+    kitty_input_set_text_mode(saveStringEnter || chat_on);
     kitty_input_poll();
     return kitty_input_pop(pressed, key);
 }
@@ -308,14 +303,25 @@ void DG_SetWindowTitle(const char *title) {
     } else {
         g_game_title[0] = '\0';
     }
-    if (rex_tty_fd() >= 0) {
-        update_window_title(rex_tty_now_ms(), 1);
-    }
+    /* Publish on the first draw, once the engine has initialized the player. */
 }
 
 /* --------------------------------------------------------------------------
  * Entry point
  * -------------------------------------------------------------------------- */
+
+/* Keep upstream cleanup, but also report fatal errors after the alternate
+ * screen has closed. Normally stderr is redirected into transient telemetry. */
+extern void idrex_engine_error(char *format, ...);
+void I_Error(char *format, ...) {
+    char message[1024];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    rex_tty_set_error(message);
+    idrex_engine_error("%s", message);
+}
 
 static int file_exists(const char *path) {
     struct stat st;
@@ -619,7 +625,8 @@ static void print_usage(const char *prog) {
         "idrex %s (%s)\n"
         "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--no-status]\n"
         "       [--audio] [--audio-pcm-port PORT] [--audio-ws-port PORT] [--audio-open]\n"
-        "       [--version] [--rex-help] [doom args...]\n"
+        "       [--save-dir PATH] [--version] [--rex-help] [doom args...]\n"
+        "Saves are separate per game and mod set. Use --save-dir .savegame for old slots.\n"
         "Run with no flags after `make install` to auto-discover your installed IWAD.\n"
         "Pass `-iwad game.wad` or `-file my_mod.wad` explicitly; PWADs placed in\n"
         "`~/.local/share/idrex/wads/` or `pwads/` are supported automatically.\n",
@@ -644,11 +651,22 @@ int main(int argc, char **argv) {
     int has_file = 0;
     int pwad_is_doom2 = -1;
     doom_argv[doom_argc++] = argv[0];
+    doom_argv[doom_argc++] = "-nogui";
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
             g_target_fps = atoi(argv[++i]);
             if (g_target_fps < 1) g_target_fps = 1;
+        } else if (strcmp(argv[i], "--save-dir") == 0) {
+            if (i + 1 == argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+                fprintf(stderr, "idrex: --save-dir needs a directory\n");
+                for (int j = 0; j < owned_count; j++) free(owned_strs[j]);
+                free(owned_strs);
+                free(doom_argv);
+                return 1;
+            }
+            doom_argv[doom_argc++] = argv[i];
+            doom_argv[doom_argc++] = argv[++i];
         } else if (strcmp(argv[i], "--no-zlib") == 0) {
             g_use_zlib = 0;
         } else if (strcmp(argv[i], "--halfblock") == 0) {

@@ -20,12 +20,14 @@ typedef struct {
     uint64_t payload_bytes;
     uint64_t wire_bytes;
     uint64_t encode_us;     /* pack + hash + zlib + base64/ANSI format */
-    uint64_t write_us;      /* rex_tty_write_all() PTY write time */
+    uint64_t write_us;      /* Elapsed time to deliver the complete frame */
     uint64_t max_frame_us;  /* worst single-frame (encode + write) time */
 } kitty_gfx_interval_t;
 
 typedef struct {
     uint64_t frames_sent;
+    uint64_t total_payload_bytes;
+    uint64_t total_wire_bytes;
     uint64_t frames_skipped;    /* Unchanged framebuffer (FNV-1a hash match). */
     uint64_t frames_dropped;    /* PTY was not writable (backpressure drop). */
     uint64_t total_encode_us;
@@ -59,7 +61,7 @@ void kitty_gfx_destroy(kitty_gfx_renderer_t *r);
  * hash deduplication, clears borders, and re-places the frame at the new size.
  *
  * Returns:
- *   1 if the frame was transmitted
+ *   1 if the frame was submitted for delivery
  *   0 if skipped (identical content) or dropped (PTY backpressure)
  *  -1 on write/encoding error
  */
@@ -71,7 +73,7 @@ int kitty_gfx_draw_frame(
 );
 
 /* Return cumulative counters and last-frame byte counts. */
-kitty_gfx_stats_t kitty_gfx_get_stats(const kitty_gfx_renderer_t *r);
+kitty_gfx_stats_t kitty_gfx_get_stats(kitty_gfx_renderer_t *r);
 
 /* Return per-interval counters/timings since the last call and reset them. */
 kitty_gfx_interval_t kitty_gfx_take_interval(kitty_gfx_renderer_t *r);

@@ -8,6 +8,9 @@ typedef void (*kitty_input_debug_cb)(int pressed, unsigned char doom_key, uint32
 /* Reset parser state and ring buffer. */
 void kitty_input_init(void);
 
+/* Preserve printable characters while editing a save name or chat message. */
+void kitty_input_set_text_mode(int active);
+
 /*
  * Optional callback invoked on every parsed press/release event (used by
  * rex_gfx_bench to log Kitty Keyboard events to stderr).

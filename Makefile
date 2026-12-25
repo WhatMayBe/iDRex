@@ -16,7 +16,7 @@ REX_CONFIG_DIR ?= $(HOME)/.config/rex
 COMMON_SRCS  := src/rex_tty.c src/kitty_gfx.c src/kitty_input.c src/rex_status.c
 COMMON_OBJS  := $(patsubst src/%.c,$(OBJDIR)/src/%.o,$(COMMON_SRCS))
 BENCH_OBJ    := $(OBJDIR)/src/rex_gfx_bench.o
-DOOM_REX_OBJ := $(OBJDIR)/src/doomgeneric_rex.o $(OBJDIR)/src/rex_sound.o $(OBJDIR)/src/rex_audio_srv.o
+DOOM_REX_OBJ := $(OBJDIR)/src/doomgeneric_rex.o $(OBJDIR)/src/rex_saves.o $(OBJDIR)/src/rex_sound.o $(OBJDIR)/src/rex_audio_srv.o
 
 # Non-SDL upstream doomgeneric sources (omitting doomgeneric_xlib.c).
 DOOM_OBJS_NAMES := \
@@ -106,14 +106,29 @@ $(OBJDIR)/src/%.o: src/%.c | $(OBJDIR)/src
 	@echo "[cc] $<"
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
+# Compiler flag changes, including the two redirects, invalidate cached objects.
+$(DOOM_OBJS) $(SRC_OBJS): Makefile
+
+# Only redirect the upstream call site or definition, respectively.
+$(OBJDIR)/doom/d_main.o: DOOM_FLAGS += -DM_GetSaveGameDir=idrex_save_dir
+$(OBJDIR)/doom/i_system.o: DOOM_FLAGS += -DI_Error=idrex_engine_error
+
 $(OBJDIR)/doom/%.o: $(DOOM_DIR)/%.c | $(OBJDIR)/doom
 	@echo "[cc] $<"
-	$(CC) $(CFLAGS) -w -c $< -o $@
+	$(CC) $(CFLAGS) $(DOOM_FLAGS) -w -c $< -o $@
 
 $(OBJDIR)/src $(OBJDIR)/doom:
 	mkdir -p $@
 
 clean:
 	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
+
+.PHONY: test
+$(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o src/frame_pacer.h
+	$(CC) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
+
+test: all $(OBJDIR)/test_core
+	$(OBJDIR)/test_core
+	python3 -B -m unittest discover -s tests -v
 
 -include $(SRC_DEPS)

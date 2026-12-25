@@ -34,6 +34,9 @@ int rex_tty_init(void);
  */
 void rex_tty_shutdown(void);
 
+/* Display this fatal diagnostic when the normal terminal has been restored. */
+void rex_tty_set_error(const char *message);
+
 /* Return the dedicated /dev/tty file descriptor, or -1 if not initialized. */
 int rex_tty_fd(void);
 
@@ -59,14 +62,17 @@ int rex_tty_consume_resize(rex_tty_size_t *out_size);
  */
 int rex_tty_can_write(void);
 
-/*
- * Write all `len` bytes to tty_fd, retrying on EINTR/EAGAIN with select(50ms).
- * Once a Kitty APC frame begins, it must be written completely — partial writes
- * leave the terminal parser stuck waiting for ST (ESC \).
- *
- * Returns 0 on success, -1 on unrecoverable write error.
- */
-int rex_tty_write_all(const void *buf, size_t len);
+/* Submit a whole frame only after rex_tty_can_write. Control messages
+ * are serialized behind any pending bytes. Both return zero on acceptance. */
+int rex_tty_submit_frame(const void *buf, size_t len);
+int rex_tty_control(const void *buf, size_t len);
+
+/* Zero while the most recent frame is still being delivered. */
+uint64_t rex_tty_frame_done_us(void);
+
+/* Give pending output up to ms milliseconds. Return 1 if fully drained. */
+int rex_tty_drain(unsigned ms);
+void rex_tty_sleep(unsigned ms);
 
 /* Monotonic clock in milliseconds (safe for frame pacing and timeouts). */
 uint64_t rex_tty_now_ms(void);
