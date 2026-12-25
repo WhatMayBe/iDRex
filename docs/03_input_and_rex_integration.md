@@ -65,6 +65,8 @@ Both play actions enable [adaptive rendering](02_video_rendering.md#adaptive-pac
 
 When `rex.exec.session` is available, the launcher checks `--rex-help` before calling `--list-wads` on the same executable used for gameplay. Older hosts fall back to `com.superlogical.terminal.list_dir` and filename heuristics. Picking a mod offers automatic base selection or an explicit non-shareware base. Commas separate mods in an explicit `pwad` argument. The picker keeps complete paths intact.
 
+Game, benchmark, and telemetry panes run commands directly with `login=false`. This preserves the session host's `HOME` on macOS so the action uses the intended installation and save directories.
+
 The paired pane scripts share a run directory and exchange process IDs. Closing either pane closes its companion and removes the run files. On a failed launch, the game pane prints the end of the log after terminal restoration. A log arriving after cleanup waits up to two seconds for a game before exiting. The on-demand telemetry pane instead follows `/tmp/idrex_telemetry_<pid>.log` while the game lives. It can identify a running process by name, executable path, or program status.
 
 See [audio streaming](04_audio_streaming_and_sync.md) for forwarding, reconnection, and cleanup. If a remote terminal no longer connects after sleep, check that the underlying Rex session can reconnect before troubleshooting the audio receiver.

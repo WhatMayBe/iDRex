@@ -12,7 +12,13 @@ end
 rex = {
   action = function(def) actions[def.name] = def.run end,
   layout = {
-    block = function(spec) return spec end,
+    block = function(spec)
+      -- On a Mac, a login can reset HOME and select a different install
+      -- even with shell="none". This applies to game and log panes alike.
+      assert(spec.options.shell == "none" and spec.options.login == false,
+             "command panes must use the session host environment")
+      return spec
+    end,
     horizontal = function(_, game, log) return { game = game, log = log } end,
   },
   session = {
@@ -20,6 +26,10 @@ rex = {
     new_window = function(spec)
       launched = spec.layout
       return { window_id = "window", block_ids = { "game" } }
+    end,
+    new_split = function(spec)
+      launched = spec.layout
+      return { block_ids = { "telemetry" } }
     end,
     focus_block = function() end,
   },
@@ -42,6 +52,9 @@ local wads = launcher.discover_wads(ctx)
 assert(#wads == 2 and wads[1].title == "Doom II" and wads[2].is_pwad)
 local running = launcher.find_running_idrex_blocks(ctx)
 assert(#running == 1 and running[1].pid == 123)
+local log = actions.idrex_telemetry(ctx, { block_id = "game" })
+assert(log.telemetry_block_id == "telemetry" and launched.label == "iDRex Telemetry")
+assert(launched.options.command[5] == "123")
 
 local probe
 rex.exec.session = function(command)

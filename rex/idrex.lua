@@ -325,10 +325,13 @@ local function discover_wads(ctx)
   return discover_wads_via_list_dir(ctx)
 end
 
-local function shell_block(command)
+local function shell_block(command, label)
+  -- On macOS even a direct command can run through login and reset HOME.
+  -- Resolve the executable and data using the session host's environment.
   return rex.layout.block{
     flavor  = "com.superlogical.terminal.shell",
-    options = { shell = "none", command = command },
+    label   = label,
+    options = { shell = "none", login = false, command = command },
   }
 end
 
@@ -999,14 +1002,8 @@ rex.action{
       side      = "after",
       ratio     = ratio,
       focus     = false,
-      layout    = rex.layout.block{
-        flavor  = "com.superlogical.terminal.shell",
-        label   = "iDRex Telemetry",
-        options = {
-          shell   = "none",
-          command = { "/bin/sh", "-c", telemetry_script, "_", tostring(target.pid) },
-        },
-      },
+      layout    = shell_block({ "/bin/sh", "-c", telemetry_script, "_", tostring(target.pid) },
+                              "iDRex Telemetry"),
     }
     if err ~= nil then error(err, 0) end
 
