@@ -72,6 +72,17 @@ assert(actions.idrex(ctx, {}) == nil and launched == previous)
 rex.exec.session = function() error("old host") end
 assert(#launcher.discover_wads(ctx) == 2)
 
+local queued = 0
+rex.client = { queue = function() queued = queued + 1 end }
+rex.call = function()
+  return { clients = { { client_id = "command", info = { kind = "cli" } } } }
+end
+actions.idrex({ origin = "api", client_id = "command" }, { wad = "doom2.wad" })
+assert(queued == 0)
+actions.idrex({ origin = "palette", server = "remote" }, { wad = "doom2.wad" })
+assert(queued == 1)
+rex.client, rex.call = nil, nil
+
 local original_open = io.open
 io.open = function(name)
   if name:match("/idrex_audio$") then return { close = function() end } end

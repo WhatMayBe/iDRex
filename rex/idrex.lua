@@ -317,6 +317,15 @@ local function make_log_block(run_dir)
   return shell_block(make_launch_command("__log__", run_dir))
 end
 
+local function find_client(ctx)
+  if not ctx or not ctx.client_id then return nil end
+  local ok, res = pcall(rex.call, "client.list", {})
+  if not ok or type(res) ~= "table" or type(res.clients) ~= "table" then return nil end
+  for _, client in ipairs(res.clients) do
+    if client.client_id == ctx.client_id then return client end
+  end
+end
+
 local function focus_new_window(ctx, win)
   if type(win) ~= "table" then
     return
@@ -328,15 +337,14 @@ local function focus_new_window(ctx, win)
     pcall(rex.session.focus_window, { window_id = win.window_id })
   end
 
-  local has_client = ctx ~= nil and (
-    ctx.client_id ~= nil or ctx.origin == "palette" or ctx.origin == "key"
-  )
-  if not has_client or not win.window_id then
-    return
-  end
+  if not ctx or not win.window_id or type(rex.client) ~= "table" or
+      type(rex.client.queue) ~= "function" then return end
 
-  if type(rex.client) ~= "table" or type(rex.client.queue) ~= "function" then
-    return
+  -- A bare "rex do" has a client ID too. Queuing a GUI action for the
+  -- CLI reports a failure after the new window has already been created.
+  if ctx.origin ~= "palette" and ctx.origin ~= "key" then
+    local client = find_client(ctx)
+    if not client or type(client.info) ~= "table" or client.info.kind == "cli" then return end
   end
 
   -- Find the 1-based tab index of win.window_id in the current session so we
@@ -477,18 +485,9 @@ local function is_local_macos_client(ctx)
   if ctx.server ~= nil and ctx.server ~= "" then
     return true
   end
-  local ok, res = pcall(rex.call, "client.list", {})
-  if not ok or type(res) ~= "table" or type(res.clients) ~= "table" then
-    return false
-  end
-  for _, c in ipairs(res.clients) do
-    if c.client_id == ctx.client_id then
-      local is_mac = (type(c.info) == "table" and c.info.platform == "macos")
-      local is_local = (type(c.principal) == "table" and c.principal.transport == "unix")
-      return is_mac and is_local
-    end
-  end
-  return false
+  local c = find_client(ctx)
+  return c and type(c.info) == "table" and c.info.platform == "macos" and
+         type(c.principal) == "table" and c.principal.transport == "unix"
 end
 
 local function find_local_audio_bin()
