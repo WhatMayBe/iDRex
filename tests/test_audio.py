@@ -1,5 +1,6 @@
-"""A local socket sends silent transport fixtures. No audio device is opened."""
+"""Send silence over local sockets. Only the opt-in CoreAudio test opens a device."""
 from http.client import HTTPConnection, parse_headers
+import os
 from pathlib import Path
 import select
 import struct
@@ -22,10 +23,12 @@ class ReceiverTests(unittest.TestCase):
         self.server.listen()
         self.server.settimeout(3)
 
-    def connect(self, *flags):
+    def connect(self, *flags, output=False):
+        args = [RECEIVER, "--port", str(self.server.getsockname()[1]), *flags]
+        if not output:
+            args.append("--no-output")
         proc = subprocess.Popen(
-            [RECEIVER, "--no-output", "--port", str(self.server.getsockname()[1]), *flags],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.cleanup_process, proc)
         conn, _ = self.server.accept()
         self.addCleanup(conn.close)
@@ -99,6 +102,28 @@ class ReceiverTests(unittest.TestCase):
         proc.terminate()
         proc.communicate(timeout=1)
         self.assertEqual(proc.returncode, 0)
+
+    @unittest.skipUnless(os.environ.get("IDREX_TEST_COREAUDIO") == "1", "requires a Mac output device")
+    def test_simultaneous_coreaudio_start_and_stop(self):
+        # Start both queues together and close one while the other is playing.
+        # Delayed setup after the first packet used to overflow the startup
+        # buffer. Callbacks during AudioQueueStop also counted false underruns.
+        streams = [(self.connect("--exit-on-eof", output=True), count) for count in (70, 110)]
+        start = time.monotonic()
+        for i in range(110):
+            for (_, conn), count in streams:
+                if i < count:
+                    conn.sendall(CHUNK)
+                    if i + 1 == count:
+                        conn.shutdown(socket.SHUT_WR)
+            time.sleep(max(0, start + (i + 1) * 0.02 - time.monotonic()))
+        for (proc, _), count in streams:
+            with self.subTest(chunks=count):
+                _, out = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertIn("output=coreaudio", out)
+                self.assertIn(f"chunks={count} reconnects=0", out)
+                self.assertIn("underruns=0 overruns=0 non_silent=0.0%", out)
 
 
 class ServerTests(unittest.TestCase):

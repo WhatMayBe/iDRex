@@ -36,6 +36,8 @@ A slow client can miss a chunk when the socket accepts no bytes. A partial audio
 
 Both receivers start in automatic mode at 60 ms. Every 50 arrival intervals, each receiver estimates the 95th percentile of absolute deviation from 20 ms. The target starts at 40 ms for low jitter and increases by 20 ms for each additional 10 ms of measured jitter, up to 160 ms. Underruns also increase the target. Four calm windows allow a reduction of 20 ms. See [audio_jitter.h](../src/audio_jitter.h) and the browser's `adapt` function.
 
+The native receiver allocates its CoreAudio queue before connecting so that device setup does not delay incoming packets. The queue starts on the first complete packet. Callbacks returning buffers during shutdown do not count as playback underruns. With `--no-output`, the receiver skips device setup entirely.
+
 Playback waits for the target on startup and after an underrun. During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Excessive bursts discard old samples when the queue exceeds the target by 60 ms. The buffer target describes only the receiving queue. Mixing, tunnel traffic, and device scheduling add latency. Reducing video traffic with `--fps 25` can help on a congested link.
 
 ## Recovery and lifetime

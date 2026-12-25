@@ -105,6 +105,8 @@ static void ring_push(const int16_t *pcm, size_t frames, int target_ms) {
 
 static void aq_output_cb(void *userdata, AudioQueueRef aq, AudioQueueBufferRef buf) {
     (void)userdata;
+    /* AudioQueueStop can return pending buffers after playback has ended. */
+    if (g_stop) return;
     int16_t *dst = (int16_t *)buf->mAudioData;
     size_t want_frames = CHUNK_FRAMES;
 
@@ -225,7 +227,7 @@ static void print_usage(const char *prog) {
     );
 }
 
-static AudioQueueRef start_coreaudio(void) {
+static AudioQueueRef prepare_coreaudio(void) {
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.mSampleRate = SAMPLE_RATE;
@@ -249,10 +251,9 @@ static AudioQueueRef start_coreaudio(void) {
         st = AudioQueueEnqueueBuffer(aq, abuf, 0, NULL);
         if (st != noErr) goto fail;
     }
-    st = AudioQueueStart(aq, NULL);
-    if (st == noErr) return aq;
+    return aq;
 fail:
-    fprintf(stderr, "idrex_audio: cannot start CoreAudio output (%d)\n", (int)st);
+    fprintf(stderr, "idrex_audio: cannot prepare CoreAudio output (%d)\n", (int)st);
     if (aq) AudioQueueDispose(aq, true);
     return NULL;
 }
@@ -306,10 +307,14 @@ int main(int argc, char **argv) {
 
     audio_jitter_t jitter = {.target_ms = buffer_ms ? buffer_ms : JITTER_START_MS};
 
-    AudioQueueRef aq = NULL;
-
     fprintf(stderr, "[idrex_audio] target=%s:%d buffer=%dms adaptive=%d output=%s exit_on_eof=%d\n",
             host, port, jitter.target_ms, !buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
+
+    /* Allocate the device queue before the server starts sending. Preparing
+     * it on the first packet can take longer than the entire jitter buffer.
+     * Wait for real data before starting playback. */
+    AudioQueueRef aq = no_output ? NULL : prepare_coreaudio();
+    if (!no_output && !aq) return 1;
 
     double start_ms = now_ms();
     double last_report_ms = start_ms;
@@ -374,9 +379,10 @@ int main(int argc, char **argv) {
             }
         }
         last_pkt_ms = rx_ms;
-        if (!no_output && !aq) {
-            aq = start_coreaudio();
-            if (!aq) {
+        if (aq && !g_chunks_rx) {
+            OSStatus st = AudioQueueStart(aq, NULL);
+            if (st != noErr) {
+                fprintf(stderr, "idrex_audio: cannot start CoreAudio output (%d)\n", (int)st);
                 result = 1;
                 break;
             }
@@ -416,6 +422,7 @@ int main(int argc, char **argv) {
 
     if (fd >= 0) close(fd);
     if (aq) {
+        g_stop = 1;
         AudioQueueStop(aq, true);
         AudioQueueDispose(aq, true);
     }
