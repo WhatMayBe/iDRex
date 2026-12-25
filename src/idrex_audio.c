@@ -1,5 +1,4 @@
-#include "audio_jitter.h"
-#include "rex_sound.h"
+#include "audio_playback.h"
 #include "rex_args.h"
 
 #include <AudioToolbox/AudioToolbox.h>
@@ -27,26 +26,14 @@
 #define CHANNELS         REX_AUDIO_CHANNELS
 #define BYTES_PER_FRAME  (CHANNELS * 2)
 #define CHUNK_FRAMES     REX_AUDIO_CHUNK_FRAMES
-#define CHUNK_BYTES      (CHUNK_FRAMES * BYTES_PER_FRAME) /* 1,764 B = 20 ms */
+#define CHUNK_BYTES      REX_AUDIO_CHUNK_BYTES
 #define NUM_AQ_BUFFERS   3
-#define RING_CAP_FRAMES  (SAMPLE_RATE * 1) /* 1 second safety ring buffer */
 #define MAX_JIT_SAMPLES  4096
 
 static _Atomic int g_stop;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int16_t g_ring[RING_CAP_FRAMES * CHANNELS];
-static size_t g_read_idx = 0;
-static size_t g_write_idx = 0;
-static size_t g_buffered_frames = 0;
-
-static size_t g_target_frames;
-static size_t g_max_frames;
-static double g_fraction;
-static int g_playing = 0;
-
-static uint64_t g_underruns = 0;
-static uint64_t g_overruns = 0;
+static audio_playback_t g_audio;
 static uint64_t g_chunks_rx = 0;
 static uint64_t g_non_silent_chunks = 0;
 static uint64_t g_bytes_rx = 0;
@@ -65,12 +52,9 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-static void reset_ring(void) {
-    pthread_mutex_lock(&g_lock);
-    g_read_idx = g_write_idx = g_buffered_frames = 0;
-    g_fraction = 0;
-    g_playing = 0;
-    pthread_mutex_unlock(&g_lock);
+static int jitter_compare(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
 }
 
 static double percentile(double *arr, size_t n, double p) {
@@ -79,74 +63,15 @@ static double percentile(double *arr, size_t n, double p) {
     return arr[idx];
 }
 
-static void ring_push(const int16_t *pcm, size_t frames, int target_ms) {
-    pthread_mutex_lock(&g_lock);
-    g_target_frames = (size_t)(SAMPLE_RATE * target_ms / 1000);
-    g_max_frames = g_target_frames + SAMPLE_RATE * 60 / 1000;
-    for (size_t i = 0; i < frames; i++) {
-        g_ring[g_write_idx * 2]     = pcm[i * 2];
-        g_ring[g_write_idx * 2 + 1] = pcm[i * 2 + 1];
-        g_write_idx = (g_write_idx + 1) % RING_CAP_FRAMES;
-        if (g_buffered_frames < RING_CAP_FRAMES) {
-            g_buffered_frames++;
-        } else {
-            g_read_idx = (g_read_idx + 1) % RING_CAP_FRAMES;
-            g_overruns++;
-        }
-    }
-    if (g_buffered_frames > g_max_frames) {
-        size_t drop = g_buffered_frames - g_target_frames;
-        g_read_idx = (g_read_idx + drop) % RING_CAP_FRAMES;
-        g_buffered_frames -= drop;
-        g_overruns += (uint64_t)drop;
-    }
-    pthread_mutex_unlock(&g_lock);
-}
-
 static void aq_output_cb(void *userdata, AudioQueueRef aq, AudioQueueBufferRef buf) {
     (void)userdata;
     /* AudioQueueStop can return pending buffers after playback has ended. */
     if (g_stop) return;
-    int16_t *dst = (int16_t *)buf->mAudioData;
-    size_t want_frames = CHUNK_FRAMES;
-
     pthread_mutex_lock(&g_lock);
-    if (!g_playing) {
-        if (g_target_frames && g_buffered_frames >= g_target_frames) {
-            g_playing = 1;
-        } else {
-            memset(dst, 0, want_frames * BYTES_PER_FRAME);
-            pthread_mutex_unlock(&g_lock);
-            buf->mAudioDataByteSize = (UInt32)(want_frames * BYTES_PER_FRAME);
-            if (!g_stop) AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
-            return;
-        }
-    }
-
-    if (g_buffered_frames < want_frames) {
-        g_playing = 0;
-        g_underruns++;
-        memset(dst, 0, want_frames * BYTES_PER_FRAME);
-    } else {
-        double step = playback_step(g_buffered_frames * 1000.0 / SAMPLE_RATE,
-                                    g_target_frames * 1000.0 / SAMPLE_RATE);
-        for (size_t i = 0; i < want_frames; i++) {
-            size_t next = g_buffered_frames > 1 ? (g_read_idx + 1) % RING_CAP_FRAMES : g_read_idx;
-            for (size_t ch = 0; ch < CHANNELS; ch++) {
-                int a = g_ring[g_read_idx * CHANNELS + ch];
-                int b = g_ring[next * CHANNELS + ch];
-                dst[i * CHANNELS + ch] = (int16_t)(a + (b - a) * g_fraction);
-            }
-            g_fraction += step;
-            size_t consumed = (size_t)g_fraction;
-            g_fraction -= consumed;
-            g_read_idx = (g_read_idx + consumed) % RING_CAP_FRAMES;
-            g_buffered_frames -= consumed;
-        }
-    }
+    playback_render(&g_audio, buf->mAudioData, now_ms());
     pthread_mutex_unlock(&g_lock);
 
-    buf->mAudioDataByteSize = (UInt32)(want_frames * BYTES_PER_FRAME);
+    buf->mAudioDataByteSize = CHUNK_BYTES;
     if (!g_stop) AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
 }
 
@@ -309,10 +234,10 @@ int main(int argc, char **argv) {
     signal(SIGHUP, handle_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    audio_jitter_t jitter = {.target_ms = buffer_ms ? buffer_ms : JITTER_START_MS};
+    playback_reset(&g_audio, buffer_ms);
 
     fprintf(stderr, "[idrex_audio] target=%s:%d buffer=%dms adaptive=%d output=%s exit_on_eof=%d\n",
-            host, port, jitter.target_ms, !buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
+            host, port, g_audio.jitter.target_ms, !buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
 
     /* AudioQueueStart itself can block longer than the jitter buffer. Finish
      * it before connecting. The callback plays silence until the ring fills. */
@@ -321,7 +246,6 @@ int main(int argc, char **argv) {
 
     double start_ms = now_ms();
     double last_report_ms = start_ms;
-    double last_pkt_ms = 0.0;
     int16_t chunk[CHUNK_FRAMES * CHANNELS];
 
     int fd = -1;
@@ -329,10 +253,9 @@ int main(int argc, char **argv) {
     double timeout = connect_timeout_s > 0 ? connect_timeout_s * 1000 : INFINITY;
     double connect_by = start_ms + timeout;
     unsigned reconnects = 0;
-    uint64_t last_underruns = 0;
     int result = 0;
     while (!g_stop && now_ms() < end) {
-        if (!last_pkt_ms && now_ms() >= connect_by) {
+        if (g_audio.last_packet_ms < 0 && now_ms() >= connect_by) {
             fprintf(stderr, "idrex_audio: timed out waiting for a complete audio packet\n");
             result = 1;
             break;
@@ -346,68 +269,58 @@ int main(int argc, char **argv) {
         }
 
         double deadline = fmin(end, now_ms() + 5000);
-        if (!last_pkt_ms) deadline = fmin(deadline, connect_by);
+        if (g_audio.last_packet_ms < 0) deadline = fmin(deadline, connect_by);
         int rc = read_exact(fd, (uint8_t *)chunk, sizeof(chunk), deadline);
         if (rc <= 0) {
             close(fd);
             fd = -1;
             if (g_stop || now_ms() >= end) break;
-            if (last_pkt_ms) {
+            if (g_audio.last_packet_ms >= 0) {
                 if (exit_on_eof) {
                     if (rc < 0) result = 1;
                     break;
                 }
-                last_pkt_ms = 0;
                 connect_by = now_ms() + timeout;
-                reset_ring();
-                jitter.count = jitter.calm = 0;
+                pthread_mutex_lock(&g_lock);
+                playback_reset(&g_audio, buffer_ms);
+                pthread_mutex_unlock(&g_lock);
             }
             wait_socket(-1, 0, fmin(end, fmin(connect_by, now_ms() + 100)));
             continue;
         }
 
         double rx_ms = now_ms();
-        if (!last_pkt_ms && g_chunks_rx) reconnects++;
-        if (last_pkt_ms > 0.0) {
-            double j = fabs(rx_ms - last_pkt_ms - 20.0);
+        if (g_audio.last_packet_ms < 0 && g_chunks_rx) reconnects++;
+        if (g_audio.last_packet_ms >= 0) {
+            double j = fabs(rx_ms - g_audio.last_packet_ms - 20.0);
             g_jit_samples[g_jit_write] = j;
             g_jit_write = (g_jit_write + 1) % MAX_JIT_SAMPLES;
             if (g_jit_count < MAX_JIT_SAMPLES) g_jit_count++;
-            if (!buffer_ms) {
-                pthread_mutex_lock(&g_lock);
-                uint64_t ur = g_underruns;
-                pthread_mutex_unlock(&g_lock);
-                jitter_observe(&jitter, j, ur > last_underruns);
-                last_underruns = ur;
-            }
         }
-        last_pkt_ms = rx_ms;
+        pthread_mutex_lock(&g_lock);
+        playback_receive(&g_audio, no_output ? NULL : chunk, rx_ms);
+        pthread_mutex_unlock(&g_lock);
 
-        const int16_t *pcm = chunk;
         int non_silent = 0;
         for (size_t i = 0; i < CHUNK_FRAMES * CHANNELS; i++) {
-            if (pcm[i] != 0) { non_silent = 1; break; }
+            if (chunk[i] != 0) { non_silent = 1; break; }
         }
         g_chunks_rx++;
         if (non_silent) g_non_silent_chunks++;
         g_bytes_rx += sizeof(chunk);
 
-        if (!no_output) {
-            ring_push(pcm, CHUNK_FRAMES, jitter.target_ms);
-        }
-
         if (rx_ms - last_report_ms >= 1000.0) {
             double buf_ms;
             pthread_mutex_lock(&g_lock);
-            buf_ms = (double)g_buffered_frames * 1000.0 / (double)SAMPLE_RATE;
-            uint64_t ur = g_underruns;
-            uint64_t ov = g_overruns;
+            buf_ms = (double)g_audio.buffered_frames * 1000.0 / (double)SAMPLE_RATE;
+            uint64_t ur = g_audio.underruns;
+            uint64_t ov = g_audio.overruns;
             pthread_mutex_unlock(&g_lock);
 
             fprintf(stderr,
                     "[idrex_audio] chunks=%llu buf=%.1fms target=%dms ur=%llu ov=%llu ns=%.1f%%\n",
                     (unsigned long long)g_chunks_rx,
-                    buf_ms, jitter.target_ms,
+                    buf_ms, g_audio.jitter.target_ms,
                     (unsigned long long)ur,
                     (unsigned long long)ov,
                     g_chunks_rx ? (100.0 * (double)g_non_silent_chunks / (double)g_chunks_rx) : 0.0);
@@ -431,13 +344,13 @@ int main(int argc, char **argv) {
             "underruns=%llu overruns=%llu non_silent=%.1f%%\n",
             elapsed_s,
             (unsigned long long)g_chunks_rx,
-            reconnects, jitter.target_ms,
+            reconnects, g_audio.jitter.target_ms,
             ((double)g_bytes_rx / 1024.0) / elapsed_s,
             percentile(g_jit_samples, g_jit_count, 0.50),
             percentile(g_jit_samples, g_jit_count, 0.95),
             percentile(g_jit_samples, g_jit_count, 1.00),
-            (unsigned long long)g_underruns,
-            (unsigned long long)g_overruns,
+            (unsigned long long)g_audio.underruns,
+            (unsigned long long)g_audio.overruns,
             g_chunks_rx ? (100.0 * (double)g_non_silent_chunks / (double)g_chunks_rx) : 0.0);
 
     return result;

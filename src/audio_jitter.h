@@ -1,44 +1,39 @@
 #ifndef AUDIO_JITTER_H
 #define AUDIO_JITTER_H
 
-#include <stdlib.h>
-
 /* Network-thread policy, shared in behavior with the browser player. The
  * producer still sends 20 ms chunks so older receivers remain compatible. */
 #define JITTER_WINDOW 50
-#define JITTER_START_MS 60
+#define JITTER_START_MS 120
 #define JITTER_MIN_MS 40
 #define JITTER_MAX_MS 160
 
 typedef struct {
-    double samples[JITTER_WINDOW];
+    int busy;
     unsigned count;
     unsigned calm;
     int target_ms;
 } audio_jitter_t;
 
-static inline int jitter_compare(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
-}
-
-static inline void jitter_observe(audio_jitter_t *j, double jitter_ms, int underrun) {
-    if (underrun) {
-        if (j->target_ms < JITTER_MAX_MS) j->target_ms += 20;
+/* A single long stall can drain the queue even when the 95th percentile
+ * looks fine. Only late arrivals contribute to the target. */
+static inline void jitter_observe(audio_jitter_t *j, double late_ms, int underrun) {
+    int wanted = JITTER_MIN_MS;
+    if (late_ms >= 60) wanted = JITTER_MAX_MS;
+    else if (late_ms > 0) wanted += 20 * (int)(late_ms / 10);
+    if (underrun || wanted >= j->target_ms) {
+        if (underrun && j->target_ms < JITTER_MAX_MS) j->target_ms += 20;
+        if (wanted > j->target_ms) j->target_ms = wanted;
+        j->busy = 1;
         j->calm = 0;
     }
-    j->samples[j->count++] = jitter_ms;
-    if (j->count < JITTER_WINDOW) return;
-    qsort(j->samples, j->count, sizeof(double), jitter_compare);
-    double p95 = j->samples[(j->count - 1) * 95 / 100];
-    int wanted = p95 >= 60 ? JITTER_MAX_MS : JITTER_MIN_MS + 20 * (int)(p95 / 10);
-    j->count = 0;
-    if (wanted >= j->target_ms) {
-        j->target_ms = wanted;
-        j->calm = 0;
-    } else if (++j->calm == 4) {
-        j->target_ms -= 20;
-        j->calm = 0;
+    if (++j->count == JITTER_WINDOW) {
+        if (!j->busy && ++j->calm == 4) {
+            j->target_ms -= 20;
+            j->calm = 0;
+        }
+        j->busy = 0;
+        j->count = 0;
     }
 }
 

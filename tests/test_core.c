@@ -1,5 +1,5 @@
 /* A pipe and a manual clock let us split terminal input at every byte. */
-#include "audio_jitter.h"
+#include "audio_playback.h"
 #include "doomkeys.h"
 #include "frame_pacer.h"
 #include "kitty_gfx.h"
@@ -221,19 +221,162 @@ static void test_text(void) {
 
 static void test_jitter(void) {
     audio_jitter_t j = {.target_ms = JITTER_START_MS};
-    for (int i = 0; i < 4 * JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
+    CHECK(j.target_ms == 120);
+    for (int i = 0; i < 16 * JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
     CHECK(j.target_ms == 40);
-    for (int i = 0; i < JITTER_WINDOW; i++) jitter_observe(&j, i < 5 ? 32 : 1, 0);
+    jitter_observe(&j, -20, 0);
+    CHECK(j.target_ms == 40);
+    jitter_observe(&j, 32, 0);
     CHECK(j.target_ms == 100);
-    for (int i = 0; i < 10; i++) jitter_observe(&j, 15, 1);
+    jitter_observe(&j, 0, 1);
+    CHECK(j.target_ms == 120);
+    jitter_observe(&j, 110, 0);
     CHECK(j.target_ms == 160);
-    for (int i = 0; i < 3 * JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
+    jitter_observe(&j, 0, 1);
     CHECK(j.target_ms == 160);
-    for (int i = 0; i < JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
+    /* Finish the busy window. Only complete quiet windows count. */
+    for (unsigned i = j.count; i < JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
+    for (int i = 0; i < 4 * JITTER_WINDOW - 1; i++) jitter_observe(&j, 2, 0);
+    CHECK(j.target_ms == 160);
+    jitter_observe(&j, 2, 0);
     CHECK(j.target_ms == 140);
     CHECK(playback_step(40, 40) == 1);
     CHECK(playback_step(100, 40) == 1.005);
     CHECK(playback_step(20, 140) == 0.995);
+}
+
+static void test_playback(void) {
+    audio_playback_t p = {0};
+    int16_t audio[REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHANNELS] = {1234, -4567};
+    int16_t out[REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHANNELS];
+
+    /* Six packets can arrive in less than 120 ms. Do not spend them early. */
+    playback_reset(&p, 0);
+    for (int i = 0; i < 6; i++) playback_receive(&p, audio, 1000 + 20 * i);
+    playback_render(&p, out, 1119);
+    CHECK(!p.playing && out[0] == 0 && p.underruns == 0);
+    playback_render(&p, out, 1120);
+    CHECK(p.playing && out[0] == 1234 && out[1] == -4567);
+    for (int i = 1; i <= 7; i++) playback_render(&p, out, 1120 + 20 * i);
+    CHECK(!p.playing && p.underruns == 1 && out[0] == 0);
+    playback_receive(&p, audio, 1280);
+    CHECK(p.jitter.target_ms == 160);
+
+    /* The next stream has its own estimates and must also fill the queue. */
+    playback_reset(&p, 0);
+    CHECK(p.buffered_frames == 0 && p.underruns == 1 && p.jitter.target_ms == 120);
+    playback_receive(&p, audio, 3000);
+    playback_render(&p, out, 3120);
+    CHECK(!p.playing && out[0] == 0 && p.underruns == 1);
+
+    /* Start promptly on a batch. A falling target must drain it without
+     * dropping frames. Eleven packets fill the 220 ms safety limit. */
+    for (int batch = 1; batch <= 11; batch++) {
+        playback_reset(&p, 0);
+        for (int i = 0; i < batch; i++) playback_receive(&p, audio, 0);
+        for (int i = 0; i < 210; i++) {
+            playback_render(&p, out, i * 20);
+            if (batch + i == 7) CHECK(p.playing);
+            playback_receive(&p, audio, (i + 1) * 20);
+        }
+        CHECK(p.overruns == 0 && p.underruns == 1 && p.jitter.target_ms == 100);
+    }
+    playback_reset(&p, 0);
+    for (int i = 0; i < 12; i++) playback_receive(&p, audio, 0);
+    CHECK(p.overruns == REX_AUDIO_CHUNK_FRAMES);
+    CHECK(p.buffered_frames == 11 * REX_AUDIO_CHUNK_FRAMES);
+
+    /* Fixed mode starts on fill alone and retains the overflow guard. */
+    uint64_t dropped = p.overruns;
+    playback_reset(&p, 20);
+    playback_receive(&p, audio, 0);
+    playback_render(&p, out, 0);
+    CHECK(p.playing && out[0] == 1234 && out[1] == -4567);
+    for (int i = 0; i < 5; i++) playback_receive(&p, audio, 200);
+    CHECK(p.jitter.target_ms == 20 && p.buffered_frames == REX_AUDIO_CHUNK_FRAMES);
+    CHECK(p.overruns - dropped == 4 * REX_AUDIO_CHUNK_FRAMES);
+}
+
+/* Real receiver and interpolation with a virtual device clock. Preserve
+ * simultaneous arrivals, then append 40 s of evenly spaced packets. */
+enum { CAPTURE_CHUNKS = 1500, CAPTURE_TRIALS = 4 };
+
+static void replay_audio(const double *times, int phase, int stress) {
+    audio_playback_t p = {0};
+    playback_reset(&p, 0);
+    int16_t chunk[REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHANNELS];
+    int16_t out[REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHANNELS];
+    for (size_t i = 0; i < sizeof(chunk) / sizeof(chunk[0]); i++) chunk[i] = 8192;
+    int before = failures, callback = phase, played = 0;
+    uint64_t underruns = 0, drops = 0;
+    double end = times[CAPTURE_CHUNKS - 1];
+    for (int i = 0; i < CAPTURE_CHUNKS + 2000; i++) {
+        double arrival = i < CAPTURE_CHUNKS ? times[i] : end + 20 * (i - CAPTURE_CHUNKS + 1);
+        while (callback < arrival) {
+            playback_render(&p, out, callback);
+            if (out[0] == 8192 && out[REX_AUDIO_CHUNK_FRAMES * 2 - 1] == 8192) played++;
+            callback += 20;
+        }
+        playback_receive(&p, chunk, arrival);
+        CHECK(p.jitter.target_ms >= 40 && p.jitter.target_ms <= 160);
+        CHECK(p.buffered_frames <= 11 * REX_AUDIO_CHUNK_FRAMES);
+        if (i == CAPTURE_CHUNKS - 1) {
+            underruns = p.underruns;
+            drops = p.overruns;
+            if (stress) {
+                /* Gaps up to 348 ms exceed the queue. Bound interruptions
+                 * and limit discarded audio to 1.1 seconds across the run. */
+                CHECK(played * 20 >= 28000);
+                CHECK(underruns <= 12);
+                CHECK(drops <= 55 * REX_AUDIO_CHUNK_FRAMES);
+            } else {
+                CHECK(played * 20 >= end - 250);
+                CHECK(underruns == 0 && drops == 0);
+            }
+        }
+    }
+    CHECK(p.underruns == underruns && p.overruns == drops);
+    CHECK(p.jitter.target_ms == 40);
+    CHECK(p.buffered_frames <= 4 * REX_AUDIO_CHUNK_FRAMES);
+    if (failures != before) {
+        fprintf(stderr, "Replay %.3f ms, phase %d ms: %llu underruns, %llu dropped frames\n",
+                end, phase, (unsigned long long)underruns, (unsigned long long)drops);
+    }
+}
+
+static void test_captured_audio(void) {
+    FILE *file = fopen("tests/fixtures/pcm-arrivals.csv", "r");
+    CHECK(file != NULL);
+    if (!file) return;
+    char line[128];
+    CHECK(fgets(line, sizeof(line), file) && !strcmp(line, "trial_1_ms,trial_2_ms,trial_3_ms,stress_ms\n"));
+    double times[CAPTURE_TRIALS][CAPTURE_CHUNKS];
+    for (int i = 0; i < CAPTURE_CHUNKS; i++) {
+        if (!fgets(line, sizeof(line), file) ||
+            sscanf(line, "%lf,%lf,%lf,%lf", &times[0][i], &times[1][i],
+                   &times[2][i], &times[3][i]) != CAPTURE_TRIALS) {
+            CHECK(0 && "invalid audio timing fixture");
+            fclose(file);
+            return;
+        }
+    }
+    CHECK(fgetc(file) == EOF);
+    fclose(file);
+    for (int t = 0; t < CAPTURE_TRIALS; t++) {
+        for (int i = 0; i < CAPTURE_CHUNKS; i++) {
+            double ms = times[t][i];
+            if (!(ms <= 31000 && (i ? ms >= times[t][i - 1] : ms == 0))) {
+                CHECK(0 && "invalid arrival time");
+                return;
+            }
+        }
+        for (int phase = 0; phase < 20; phase += 5) replay_audio(times[t], phase, t == 3);
+    }
+    /* A late connection batches the first 100 ms of the first trace. */
+    for (int i = 0; i < CAPTURE_CHUNKS; i++) {
+        times[0][i] = times[0][i] < 100 ? 0 : times[0][i] - 100;
+    }
+    replay_audio(times[0], 0, 0);
 }
 
 static void test_pacing(void) {
@@ -376,6 +519,8 @@ int main(void) {
     test_pacing();
     test_video_rate();
     test_jitter();
+    test_playback();
+    test_captured_audio();
     test_resize(0);
     test_resize(1);
     close(fds[0]);
