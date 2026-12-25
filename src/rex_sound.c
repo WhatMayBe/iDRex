@@ -364,8 +364,8 @@ void I_PrecacheSounds(sfxinfo_t *sounds, int num_sounds) {
     }
 }
 
-/* Music stubs (spike focuses on low-latency DMX PCM SFX). */
-void I_InitMusic(void) {}
+/* This backend only supports effects, regardless of the engine config. */
+void I_InitMusic(void) { snd_musicdevice = SNDDEVICE_NONE; }
 void I_ShutdownMusic(void) {}
 void I_SetMusicVolume(int volume) { (void)volume; }
 void I_PauseSong(void) {}

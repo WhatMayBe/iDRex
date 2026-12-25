@@ -16,7 +16,7 @@ Doom sound events → DMX decoder → 16-voice stereo mixer
       idrex_audio → CoreAudio                       PCM ring → AudioWorklet
 ```
 
-[rex_sound.c](../src/rex_sound.c) reads DMX samples, excludes their leading and trailing padding, resamples to 22,050 Hz, and caches decoded effects. The mixer pans voices into a stereo accumulator and soft-clips loud mixes. Music callbacks remain inactive.
+[rex_sound.c](../src/rex_sound.c) reads DMX samples, excludes their leading and trailing padding, resamples to 22,050 Hz, and caches decoded effects. The mixer pans voices into a stereo accumulator and soft-clips loud mixes. The backend disables music. The build patch for `S_ChangeMusic` skips song lookups when no music device is active, so Hacx can start without Doom II's title and level music. The pinned engine does not apply Hacx's embedded DeHackEd changes, so gameplay can differ from Hacx 1.2.
 
 The producer sends one 20 ms chunk of 441 stereo frames every 20 ms. Each chunk is 1,764 bytes of interleaved signed 16-bit little-endian PCM. A monotonic clock limits scheduling drift and resets the schedule after long stalls. The mixer releases its voice lock before calling the network sink.
 

@@ -332,6 +332,8 @@ int DG_GetKey(int *pressed, unsigned char *key) {
 }
 
 void DG_SetWindowTitle(const char *title) {
+    /* DoomGeneric groups Hacx with Doom II when choosing a title. */
+    if (gamemission == pack_hacx) title = "Hacx";
     if (title) {
         while (*title && isspace((unsigned char)*title)) {
             title++;

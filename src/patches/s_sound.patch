@@ -1,0 +1,18 @@
+--- a/s_sound.c
++++ b/s_sound.c
+@@ -603,8 +603,15 @@
+     musicinfo_t *music = NULL;
+     char namebuf[9];
+     void *handle;
+ 
++    // A sound-effects-only backend has no use for song data. Some
++    // supported IWADs do not contain Doom's music lumps at all.
++    if (snd_musicdevice == SNDDEVICE_NONE)
++    {
++        return;
++    }
++
+     // The Doom IWAD file has two versions of the intro music: d_intro
+     // and d_introa.  The latter is used for OPL playback.
+ 
+     if (musicnum == mus_intro && (snd_musicdevice == SNDDEVICE_ADLIB
