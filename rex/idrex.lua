@@ -482,8 +482,10 @@ valid_port() {
 }
 
 set -- "$rex_bin"
+probe_timeout=2
 if [ -n "$remote_server" ]; then
   set -- "$@" -S "$remote_server"
+  probe_timeout=8
   state=$(mktemp -d "${TMPDIR:-/tmp}/idrex-forward.XXXXXXXX") || exit 1
 fi
 if [ -n "$session_id" ]; then
@@ -492,12 +494,20 @@ if [ -n "$session_id" ]; then
 fi
 
 # new_window returns before the game finishes starting its audio server.
+# Allow for SSH setup on each remote probe, but bound the whole retry loop
+# when the game never publishes its port.
 attempts=0
+deadline=$(($(date +%s) + 16))
 while watching; do
-  port=$("$@" --timeout 2s "do" -s "$session_id" -b "$game_block_id" -e "$port_lua" 2>/dev/null) || port=""
+  port=$("$@" --timeout "${probe_timeout}s" "do" -s "$session_id" -b "$game_block_id" -e "$port_lua" 2>/dev/null) || port=""
   if valid_port "$port"; then break; fi
   attempts=$((attempts + 1))
-  if [ "$attempts" -ge 60 ]; then echo "idrex: no PCM listener in the game block" >&2; exit 1; fi
+  remaining=$((deadline - $(date +%s)))
+  if [ "$attempts" -ge 60 ] || [ "$remaining" -le 0 ]; then
+    echo "idrex: no PCM listener in the game block" >&2
+    exit 1
+  fi
+  if [ "$remaining" -lt "$probe_timeout" ]; then probe_timeout=$remaining; fi
   sleep 0.1
 done
 

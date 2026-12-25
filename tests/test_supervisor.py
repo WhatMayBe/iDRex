@@ -25,7 +25,10 @@ case "$0 $*" in
     else echo http://localhost:30001; fi ;;
   *' -b '*)
     printf '%s\n' "$@" > query
+    # A four-second SSH setup must fit in the timeout for a single probe.
+    case " $* " in *" -S slow --timeout "[123]"s "*) exit 1 ;; esac
     if [ ! -e queried ]; then touch queried; exit 0; fi
+    if [ -e missing ]; then exit 0; fi
     echo 20001
     exit 0 ;;
   *) role=watch ;;
@@ -38,12 +41,18 @@ if [ "$role" = forward ]; then rm -f forward.close; touch restarted; fi
 
 
 class SupervisorTests(unittest.TestCase):
-    def launch(self, remote="", session="", block="game", *, invalid=False):
+    def launch(self, remote="", session="", block="game", *, invalid=False, missing=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         if invalid:
             (self.home / "invalid").touch()
+        if missing:
+            (self.home / "missing").touch()
+            # Advance the clock past the discovery deadline after the first query.
+            clock = self.home / "date"
+            clock.write_text("#!/bin/sh\nif [ -e queried ]; then echo 30; else echo 0; fi\n")
+            clock.chmod(0o755)
         for name in ("rex", "idrex_audio"):
             program = self.home / name
             program.write_text(HELPER)
@@ -95,9 +104,23 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual((self.home / "ports").read_text().count("--url-only"), 4)
         self.assertFalse(list(self.home.glob("idrex-forward.*")))
 
+    def test_slow_remote_probe_retries_until_game_is_ready(self):
+        self.launch("slow", "session")
+        self.wait_for("receiver.started")
+        self.assertIn("127.0.0.1:20001", (self.home / "ports").read_text())
+
+    def test_missing_port_stops_at_discovery_deadline(self):
+        self.launch("remote", "session", missing=True)
+        self.assertEqual(self.process.wait(timeout=3), 1)
+        self.assertTrue((self.home / "queried").exists())
+        self.assertFalse((self.home / "ports").exists())
+        self.assertFalse((self.home / "receiver.started").exists())
+        self.assertFalse(list(self.home.glob("idrex-forward.*")))
+
     def test_no_watcher_exits_on_eof(self):
         self.launch()
         self.wait_for("receiver.started")
+        self.assertIn("--timeout\n2s\n", (self.home / "query").read_text())
         self.assertIn("--exit-on-eof", (self.home / "args").read_text())
         self.assertIn("20001", (self.home / "args").read_text())
         (self.home / "receiver.close").touch()
