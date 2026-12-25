@@ -109,6 +109,91 @@ class BuildTests(unittest.TestCase):
         self.run_make("uninstall")
         self.assertTrue(changed.exists())
 
+    def check_rex_config(self, init, expected):
+        # Use the real config parser when available. CI also runs the config
+        # against plain Lua with the same module path and registration API.
+        if shutil.which("rex"):
+            env = {k: v for k, v in self.env.items() if not k.startswith("REX_")}
+            env.update(REX_CONFIG=str(init), XDG_CONFIG_HOME=str(init.parent.parent))
+            result = subprocess.run(["rex", "config", "check", str(init)], env=env,
+                                    cwd=self.home, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"actions: {expected}\n", result.stdout)
+        if shutil.which("lua"):
+            script = """
+                package.path = os.getenv('CONFIG') .. '/?.lua'
+                local actions = 0
+                rex = { action = function() actions = actions + 1 end }
+                dofile(os.getenv('CONFIG') .. '/init.lua')
+                assert(actions == tonumber(os.getenv('EXPECTED')))
+            """
+            subprocess.run(["lua", "-e", script], check=True, cwd=self.home, timeout=10,
+                           env=dict(self.env, CONFIG=str(init.parent), EXPECTED=str(expected)))
+
+    def test_optional_launcher_survives_updates_and_uninstall(self):
+        config = self.home / ".config/rex"
+        config.mkdir(parents=True)
+        init = config / "init.lua"
+        snippet = (self.repo / "rex/enable.lua").read_text()
+        init.write_text("-- existing config" + snippet)
+        self.check_rex_config(init, 0)
+        self.run_make("install")
+        self.check_rex_config(init, 4)
+        source = self.repo / "rex/idrex.lua"
+        source.write_text(source.read_text() + "\n-- new release\n")
+        self.run_make("install")
+        self.assertEqual((config / "idrex.lua").read_bytes(), source.read_bytes())
+        self.run_make("uninstall")
+        self.assertEqual(init.read_text(), "-- existing config" + snippet)
+        self.assertFalse((config / "idrex.lua").exists())
+        self.assertFalse((config / ".idrex.sha256").exists())
+        self.check_rex_config(init, 0)
+        if shutil.which("lua"):
+            (config / "idrex.lua").write_text('error("broken launcher")')
+            result = subprocess.run(["lua", "init.lua"], cwd=config,
+                                    env=dict(self.env, LUA_PATH="./?.lua"),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("broken launcher", result.stderr)
+
+    def test_uninstall_keeps_legacy_rex_config_loadable(self):
+        self.run_make("install")
+        config = self.home / ".config/rex"
+        init = config / "init.lua"
+        dotfile = self.home / "my config.lua"
+        original = ('require("idrex")\n'
+                    'rex.action{name="other", title="Other", run=function() end}\n')
+        dotfile.write_text(original)
+        init.symlink_to(dotfile)
+        self.check_rex_config(init, 5)
+        for _ in range(2):
+            self.run_make("uninstall")
+            self.assertTrue(init.is_symlink())
+            self.assertEqual(dotfile.read_text(), original)
+            self.check_rex_config(init, 1)
+            self.assertTrue((config / "idrex.lua").is_file())
+        self.run_make("install")
+        self.check_rex_config(init, 5)
+        dotfile.write_text(original.split("\n", 1)[1])
+        self.run_make("uninstall")
+        self.assertFalse((config / "idrex.lua").exists())
+        self.check_rex_config(init, 1)
+
+    def test_install_and_uninstall_preserve_local_launchers(self):
+        launcher = self.home / ".config/rex/idrex.lua"
+        self.run_make("install")
+        launcher.write_text("-- private changes\n")
+        for target in ("install", "uninstall"):
+            self.run_make(target)
+            self.assertEqual(launcher.read_text(), "-- private changes\n")
+        own = self.home / "custom.lua"
+        launcher.rename(own)
+        launcher.symlink_to(own)
+        for target in ("install", "uninstall"):
+            self.run_make(target)
+            self.assertTrue(launcher.is_symlink())
+            self.assertEqual(own.read_text(), "-- private changes\n")
+
     def test_bad_cached_and_downloaded_data_never_installed(self):
         wad = self.wads / "freedm.wad"
         original = wad.read_bytes()

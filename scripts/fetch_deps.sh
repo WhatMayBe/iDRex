@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fetch the tested engine revision and verify the extracted game data. Never
-# overwrite an existing checkout or a different copy of a bundled WAD.
+# Fetch the pinned engine, verify game data, and manage installed copies of
+# bundled WADs and the Rex launcher. Preserve local edits and symlinks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,7 +31,7 @@ fetch_engine() {
     fi
 }
 
-wad_digest() {
+file_digest() {
     local file="$1" result
     if command -v sha256sum >/dev/null 2>&1; then
         result=$(sha256sum < "$file")
@@ -43,7 +43,7 @@ wad_digest() {
 
 verify_wad() {
     local file="$1" expected="$2"
-    if [ "$(wad_digest "$file")" != "$expected" ]; then
+    if [ "$(file_digest "$file")" != "$expected" ]; then
         echo "[deps] SHA-256 mismatch for $file. Check scripts/wads.sha256 or move the file aside to retry." >&2
         exit 1
     fi
@@ -119,7 +119,7 @@ sync_wads() {
                 previous=$(awk -v name="$wad" '$2 == name { print $1; exit }' "$receipt")
             fi
             if [ -z "$previous" ] || [ -L "$file" ] || [ ! -f "$file" ] ||
-               ! current=$(wad_digest "$file") || [ "$current" != "$previous" ]; then
+               ! current=$(file_digest "$file") || [ "$current" != "$previous" ]; then
                 echo "[$action] Preserving local WAD $file"
                 continue
             fi
@@ -144,11 +144,61 @@ sync_wads() {
     fi
 }
 
+# Never edit init.lua, which may itself be a link into a dotfiles checkout.
+# The old setup used a mandatory require. Leave a loadable, inert module only
+# while that reference remains, and manage it by digest just like the launcher.
+sync_launcher() {
+    local action="$1" config="$2" current item
+    local file="$config/idrex.lua" init="$config/init.lua" receipt="$config/.idrex.sha256"
+    for item in "$file" "$receipt"; do
+        if [ -L "$item" ] || { [ -e "$item" ] && [ ! -f "$item" ]; }; then
+            echo "[$action] Preserving local Rex file $item"
+            return
+        fi
+    done
+    if [ -f "$file" ]; then
+        current=$(file_digest "$file")
+        if [ -f "$receipt" ]; then
+            if [ "$current" != "$(cat "$receipt")" ]; then
+                echo "[$action] Preserving modified Rex launcher $file"
+                return
+            fi
+        elif ! cmp -s "$file" rex/idrex.lua && ! grep -q "^$current " scripts/legacy-launchers.sha256; then
+            echo "[$action] Preserving local Rex launcher $file"
+            return
+        fi
+    fi
+
+    if [ "$action" = uninstall ]; then
+        if [ ! -f "$file" ] || [ ! -f "$init" ] ||
+           ! grep -Eq "require[[:space:]]*\\(?[[:space:]]*['\"]idrex['\"]" "$init"; then
+            rm -f "$file" "$receipt"
+            return
+        fi
+        echo "[uninstall] Leaving an inactive module for the existing require in $init."
+        echo "[uninstall] Remove that require and rerun make uninstall for full removal."
+    else
+        echo "[install] Installing Rex launcher at $file"
+    fi
+
+    stage=$(mktemp -d "$config/.idrex.XXXXXX")
+    if [ "$action" = install ]; then
+        install -m 644 rex/idrex.lua "$stage/idrex.lua"
+    else
+        printf '%s\n' '-- iDRex was uninstalled. This keeps legacy Rex configs loadable.' 'return {}' > "$stage/idrex.lua"
+    fi
+    file_digest "$stage/idrex.lua" > "$stage/receipt"
+    mv "$stage/idrex.lua" "$file"
+    mv "$stage/receipt" "$receipt"
+}
+
 case "${1:-}" in
     --engine-only) fetch_engine ;;
+    --install-launcher) sync_launcher install "$2" ;;
+    --uninstall-launcher) sync_launcher uninstall "$2" ;;
     --install-wads) sync_wads install "$2" ;;
     --uninstall-wads) sync_wads uninstall "$2" ;;
     --wads-only|--freedoom-only) fetch_wads "$1" ;;
     "") fetch_engine; fetch_wads --wads-only ;;
-    *) echo "usage: $0 [--engine-only|--wads-only|--freedoom-only|--install-wads DIR|--uninstall-wads DIR]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--engine-only|--wads-only|--freedoom-only|--install-wads DIR|--uninstall-wads DIR|--install-launcher DIR|--uninstall-launcher DIR]" >&2; exit 2 ;;
 esac

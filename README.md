@@ -18,18 +18,21 @@ make -j4 install
 
 Installation fetches the pinned [engine revision](scripts/fetch_deps.sh) and checks the [SHA-256 hashes](scripts/wads.sha256) of the five bundled game files. It installs the binaries in `~/.local/bin`, the WADs in `~/.local/share/idrex/wads`, and the launcher in `~/.config/rex/idrex.lua`. On macOS it also installs `idrex_audio`. Add `~/.local/bin` to `PATH`.
 
-Update with `make update`. Installation records the WADs it owns. Updates and `make uninstall` leave other WADs, locally modified copies, symlinks, mods, and saves in place. This includes WADs from older installations without a receipt. If a cached dependency differs from the pinned copy, move it aside before retrying. The fetcher leaves the existing file in place.
+Update with `make update`. Installation records the WADs and launcher it owns. Updates and `make uninstall` leave other WADs, locally modified copies, symlinks, mods, and saves in place. This includes WADs from older installations without a receipt. If a cached dependency differs from the pinned copy, move it aside before retrying. The fetcher leaves the existing file in place.
 
 ### 2. Enable the optional Command Palette launcher
 
 A Mac running both Rex and the game already has the launcher after installation. For a remote game server, first copy [rex/idrex.lua](rex/idrex.lua) from the same checkout to `~/.config/rex/idrex.lua` on the client Mac.
 
-Enable the launcher once on the client.
+From a checkout on the client, append [the optional loader](rex/enable.lua) once. It skips a missing launcher and reports errors in an installed one.
 
 ```sh
-echo 'require("idrex")' >> ~/.config/rex/init.lua
+cat rex/enable.lua >> ~/.config/rex/init.lua
+rex config check
 rex config reload
 ```
+
+On the client, run `make uninstall` and then `rex config reload` to remove the installed actions. Install and uninstall leave `init.lua` untouched. If it still contains the old `require("idrex")` line, uninstall leaves an inactive module so Rex can keep loading your config. Remove that line and rerun `make uninstall` to remove the module, or replace the line with the optional loader before uninstalling. Locally edited and symlinked launchers stay in place.
 
 ### 3. Play
 

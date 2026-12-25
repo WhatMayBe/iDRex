@@ -1,8 +1,5 @@
 -- iDRex launcher module for Rex (~/.config/rex/idrex.lua).
--- Enable in ~/.config/rex/init.lua with:
---   require("idrex")
--- Then run:
---   rex config reload
+-- Append rex/enable.lua to ~/.config/rex/init.lua once, then run rex config reload.
 
 -- Display order and titles also identify known games on older hosts that
 -- can list files but cannot ask idrex to inspect the WAD headers.

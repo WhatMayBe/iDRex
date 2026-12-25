@@ -64,14 +64,13 @@ install: all bundled-wads
 	install -d "$(BINDIR)" "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(REX_CONFIG_DIR)"
 	install -m 755 idrex rex_gfx_bench $(AUDIO_CLIENT_TARGET) "$(BINDIR)/"
 	@./scripts/fetch_deps.sh --install-wads "$(DATADIR)"
-	install -m 644 rex/idrex.lua "$(REX_CONFIG_DIR)/idrex.lua"
+	@./scripts/fetch_deps.sh --install-launcher "$(REX_CONFIG_DIR)"
 	@echo ""
 	@echo "[install] Installed idrex, rex_gfx_bench$(if $(AUDIO_CLIENT_TARGET), & $(AUDIO_CLIENT_TARGET),) to $(BINDIR)"
 	@echo "[install] Installed WADs to $(DATADIR)/wads (drop custom PWADs in $(DATADIR)/pwads or wads)"
-	@echo "[install] Installed Rex action to $(REX_CONFIG_DIR)/idrex.lua"
 	@echo ""
-	@echo "Enable in Rex Command Palette:"
-	@echo "  echo 'require(\"idrex\")' >> $(REX_CONFIG_DIR)/init.lua"
+	@echo "Enable in the Rex Command Palette once on the client"
+	@echo '  cat rex/enable.lua >> "$(REX_CONFIG_DIR)/init.lua"'
 	@echo "  rex config reload"
 	@echo ""
 	@echo "Then search 'iDRex: Play…' in Rex or run 'rex do idrex' (or just 'idrex')."
@@ -80,14 +79,15 @@ update:
 	git pull --ff-only
 	$(MAKE) install
 	@if command -v rex >/dev/null 2>&1; then \
-		rex config reload 2>/dev/null || true; \
+		rex config reload || echo "[update] Rex did not reload. Check your config and retry rex config reload." >&2; \
 	fi
 
 uninstall:
-	rm -f "$(BINDIR)/idrex" "$(BINDIR)/rex_gfx_bench" "$(BINDIR)/idrex_audio" "$(REX_CONFIG_DIR)/idrex.lua"
+	rm -f "$(BINDIR)/idrex" "$(BINDIR)/rex_gfx_bench" "$(BINDIR)/idrex_audio"
+	@./scripts/fetch_deps.sh --uninstall-launcher "$(REX_CONFIG_DIR)"
 	@./scripts/fetch_deps.sh --uninstall-wads "$(DATADIR)"
 	@rmdir "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(DATADIR)" 2>/dev/null || true
-	@echo "[uninstall] Removed binaries, Rex action, and unchanged managed WADs."
+	@echo "[uninstall] Removed binaries and unchanged managed WADs."
 
 rex_gfx_bench: $(COMMON_OBJS) $(BENCH_OBJ)
 	@echo "[link] $@"
