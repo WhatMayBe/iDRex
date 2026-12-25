@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import resource
 import select
 import signal
 import socket
@@ -29,7 +30,7 @@ def key(char):
 
 
 class Terminal:
-    def __init__(self, home, args, log=True, env=None):
+    def __init__(self, home, args, log=True, env=None, *, file_limit=None):
         self.log = home / "session.log" if log else None
         self.code = None
         self.output = bytearray()
@@ -46,6 +47,10 @@ class Terminal:
                 with self.log.open("wb") as f:
                     os.dup2(f.fileno(), 2)
             fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 800, 480))
+            if file_limit is not None:
+                # Only the child gets short writes. Never fill the test host's disk.
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
             os.execv(args[0], [str(v) for v in args])
 
     def __enter__(self):
@@ -214,12 +219,12 @@ class SaveTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
 
-    def save(self, name='', game=1, extra=(), *, sequence=None):
+    def save(self, name='', game=1, extra=(), *, sequence=None, file_limit=None):
         args = [GAME, "-iwad", WADS / f"freedoom{game}.wad", "-nosound", "-nogui",
                 "-nomonsters", "-warp", "1"]
         if game == 1:
             args.append("1")
-        with Terminal(self.home, args + list(extra)) as t:
+        with Terminal(self.home, args + list(extra), file_limit=file_limit) as t:
             t.wait(lambda: b"I_InitGraphics: Auto-scaling" in t.log.read_bytes())
             t.pump(0.85)
             t.send(b"\033[12;1:1~\033[12;1:3~")  # F2
@@ -238,6 +243,8 @@ class SaveTests(unittest.TestCase):
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
             self.assertIn(LEAVE, t.output)
+
+        return t.log.read_text(errors="replace")
 
     def titles(self):
         return sorted(p.read_bytes()[:24].split(b"\0")[0]
@@ -331,6 +338,42 @@ class SaveTests(unittest.TestCase):
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
         self.assertEqual(len(list((self.home / "data/idrex/saves").iterdir())), 2)
+
+    def test_failed_overwrite_preserves_loadable_slot(self):
+        self.save(sequence=b"\rfirst\r")
+        slot = next(self.home.rglob("doomsav0.dsg"))
+        original = slot.read_bytes()
+        self.assertGreater(len(original), 8192)
+        # The second limit allows all full buffers through. Only the last
+        # partial buffer fails, which used to silently replace the slot.
+        for limit in (8192, len(original) - 1):
+            with self.subTest(limit=limit):
+                log = self.save(sequence=b"\r two\r", file_limit=limit)
+                self.assertTrue(slot.read_bytes() == original, "previous save was replaced")
+                self.assertIn("Save failed", log)
+                self.assertFalse(list(slot.parent.glob("*.tmp.*")))
+        with Terminal(self.home, [GAME, "-iwad", WADS / "freedoom1.wad",
+                                  "-nosound", "-loadgame", "0"]) as t:
+            t.wait(lambda: b"E1M1" in t.output and b"HP" in t.output)
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+
+    def test_failed_slot_replacement_keeps_game_running(self):
+        folder = self.home / "my saves"
+        slot = folder / "doomsav0.dsg"
+        slot.mkdir(parents=True)
+        (slot / "keep").write_bytes(b"keep")
+        log = self.save(sequence=b"\rnew\r", extra=["--save-dir", folder])
+        self.assertIn("Save failed", log)
+        self.assertEqual((slot / "keep").read_bytes(), b"keep")
+        self.assertEqual(list(folder.iterdir()), [slot])
+
+    def test_save_does_not_reuse_another_sessions_temporary_file(self):
+        temp = self.home / "temp.dsg"
+        temp.write_bytes(b"another session")
+        self.save(sequence=b"\rnew\r", extra=["--save-dir", self.home])
+        self.assertEqual(temp.read_bytes(), b"another session")
+        self.assertEqual(self.titles(), [b"NEW"])
 
     def test_explicit_legacy_save_directory(self):
         self.save("one", extra=["--save-dir", ".savegame"])

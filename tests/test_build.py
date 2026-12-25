@@ -68,8 +68,46 @@ class BuildTests(unittest.TestCase):
         (data / "saves/slot").write_bytes(b"save")
         self.run_make("uninstall")
         self.assertFalse(executable.exists())
+        self.assertEqual(list((data / "wads").iterdir()), [data / "wads/private.wad"])
         self.assertEqual((data / "wads/private.wad").read_bytes(), b"game")
         self.assertEqual((data / "saves/slot").read_bytes(), b"save")
+
+    def test_install_and_uninstall_respect_local_wad_ownership(self):
+        data = self.home / ".local/share/idrex/wads"
+        data.mkdir(parents=True)
+        # A pre-existing copy that happens to match the bundle is still local.
+        original = data / "doom1.wad"
+        shutil.copy(self.wads / original.name, original)
+        custom = data / "freedoom1.wad"
+        custom.write_bytes(b"my own version")
+        linked = data / "freedm.wad"
+        target = self.home / "other.wad"
+        target.write_bytes(b"linked game")
+        linked.symlink_to(target)
+        self.run_make("install")
+        self.assertEqual(custom.read_bytes(), b"my own version")
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(target.read_bytes(), b"linked game")
+        changed = data / "freedoom2.wad"
+        changed.write_bytes(b"newer local copy")
+        # A new release should replace only the previous managed version.
+        bundle = self.wads / "hacx.wad"
+        manifest = self.repo / "scripts/wads.sha256"
+        old_hash = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        bundle.write_bytes(b"new release")
+        new_hash = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        manifest.write_text(manifest.read_text().replace(old_hash, new_hash))
+        self.run_make("install")
+        self.assertEqual((data / bundle.name).read_bytes(), b"new release")
+        self.assertEqual(changed.read_bytes(), b"newer local copy")
+        self.run_make("uninstall")
+        self.assertEqual(original.read_bytes(), (self.wads / original.name).read_bytes())
+        self.assertEqual(custom.read_bytes(), b"my own version")
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(changed.read_bytes(), b"newer local copy")
+        self.assertFalse((data / "hacx.wad").exists())
+        self.run_make("uninstall")
+        self.assertTrue(changed.exists())
 
     def test_bad_cached_and_downloaded_data_never_installed(self):
         wad = self.wads / "freedm.wad"

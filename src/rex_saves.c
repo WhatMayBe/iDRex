@@ -1,7 +1,10 @@
+#include "rex_saves.h"
+
 #include "doomtype.h"
 #include "i_system.h"
 #include "m_argv.h"
 #include "m_misc.h"
+#include "p_saveg.h"
 #include "sha1.h"
 #include "w_wad.h"
 
@@ -10,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* The engine calls this after loading the IWAD and any PWADs, before it
  * looks up slots (including -loadgame). Hash the actual files in load order,
@@ -76,4 +80,61 @@ char *idrex_save_dir(char *iwad) {
     make_dirs(dir);
     printf("Using %s for savegames\n", dir);
     return dir;
+}
+
+/* These menu hooks are exported by doomgeneric but absent from m_menu.h. */
+extern void M_ReadSaveStrings(void);
+extern void M_StartMessage(char *message, void *callback, boolean needs_input);
+extern int quickSaveSlot;
+
+void idrex_save_failed(int slot) {
+    /* Don't offer to quickload a slot we never created or display the
+     * rejected description. Show a dialog even with HUD messages off. */
+    if (quickSaveSlot == slot) quickSaveSlot = -1;
+    M_ReadSaveStrings();
+    M_StartMessage("SAVE FAILED\nCHECK DISK SPACE AND PERMISSIONS\n\nPRESS A KEY", NULL, false);
+}
+
+static int write_snapshot(char *description, long limit) {
+    savegame_error = false;
+    errno = 0;
+    P_WriteSaveGameHeader(description);
+    P_ArchivePlayers();
+    P_ArchiveWorld();
+    P_ArchiveThinkers();
+    P_ArchiveSpecials();
+    P_WriteSaveGameEOF();
+
+    if (savegame_error || ferror(save_stream)) return errno ? errno : EIO;
+    long size = ftell(save_stream);
+    if (size < 0) return errno ? errno : EIO;
+    if (limit && size > limit) return EFBIG;
+    if (fflush(save_stream) || fsync(fileno(save_stream))) return errno ? errno : EIO;
+    return 0;
+}
+
+int idrex_write_save(const char *slot, char *description, long limit) {
+    /* Same directory for atomic rename, unique file for simultaneous games.
+     * The old slot stays in place until even the final buffer is on disk. */
+    char *tmp = M_StringJoin(slot, ".tmp.XXXXXX", NULL);
+    int fd = mkstemp(tmp);
+    int error = 0;
+    if (fd < 0) {
+        error = errno;
+    } else {
+        save_stream = fdopen(fd, "wb");
+        if (!save_stream) {
+            error = errno;
+            close(fd);
+        } else {
+            error = write_snapshot(description, limit);
+            if (fclose(save_stream) && !error) error = errno ? errno : EIO;
+            save_stream = NULL;
+        }
+        if (!error && rename(tmp, slot)) error = errno;
+        if (error) unlink(tmp);
+    }
+    free(tmp);
+    if (error) fprintf(stderr, "idrex: Save failed for '%s': %s\n", slot, strerror(error));
+    return !error;
 }

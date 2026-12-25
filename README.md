@@ -8,7 +8,7 @@ iDRex connects [doomgeneric](https://github.com/ozkl/doomgeneric) to Rex through
 
 ### 1. Install on the game server
 
-On macOS, run `xcode-select --install` to get the build tools. On Debian or Ubuntu, run `sudo apt install clang make zlib1g-dev curl unzip git`. Use [Rex](https://www.superlogical.com/rex/docs) 1.0.1+ or a terminal with Kitty Graphics and Kitty Keyboard support.
+On macOS, run `xcode-select --install` to get the build tools. On Debian or Ubuntu, run `sudo apt install clang make patch zlib1g-dev curl unzip git`. Use [Rex](https://www.superlogical.com/rex/docs) 1.0.1+ or a terminal with Kitty Graphics and Kitty Keyboard support.
 
 ```sh
 git clone https://github.com/WhatMayBe/iDRex.git
@@ -18,7 +18,7 @@ make -j4 install
 
 Installation fetches the pinned [engine revision](scripts/fetch_deps.sh) and checks the [SHA-256 hashes](scripts/wads.sha256) of the five bundled game files. It installs the binaries in `~/.local/bin`, the WADs in `~/.local/share/idrex/wads`, and the launcher in `~/.config/rex/idrex.lua`. On macOS it also installs `idrex_audio`. Add `~/.local/bin` to `PATH`.
 
-Update with `make update`. `make uninstall` preserves custom WADs, mods, and saves. If a cached dependency differs from the pinned copy, move it aside before retrying. The fetcher leaves the existing file in place.
+Update with `make update`. Installation records the WADs it owns. Updates and `make uninstall` leave other WADs, locally modified copies, symlinks, mods, and saves in place. This includes WADs from older installations without a receipt. If a cached dependency differs from the pinned copy, move it aside before retrying. The fetcher leaves the existing file in place.
 
 ### 2. Enable the optional Command Palette launcher
 
@@ -47,7 +47,7 @@ idrex -iwad freedoom2.wad -file first.wad "my mod.wad"
 idrex -file episode.wad
 ```
 
-Each base game and ordered set of mods has its own save slots. Moving or renaming identical data keeps the same slots. Changing content or mod order selects another directory under `$XDG_DATA_HOME/idrex/saves/`, or `~/.local/share/idrex/saves/` by default. The startup log prints the selected directory.
+Each base game and ordered set of mods has its own save slots. Moving or renaming identical data keeps the same slots. Changing content or mod order selects another directory under `$XDG_DATA_HOME/idrex/saves/`, or `~/.local/share/idrex/saves/` by default. The startup log prints the selected directory. A failed save displays a message and leaves the previous slot intact. Dismiss the message, check free space and permissions, and try saving again.
 
 **Existing saves stay in place.** To open old shared slots, select the matching game and mods and pass `--save-dir .savegame` from the original working directory. For games previously started from the palette, use `--save-dir "$HOME/.local/share/idrex/.savegame"` or `rex do idrex save_dir=.savegame`. The override also writes new saves there.
 
@@ -110,5 +110,6 @@ Tests use Python 3.9+, disposable terminals and homes, loopback sockets, and sil
 ## License
 
 - **Original code in this repo** (`src/`, `rex/`, `web/`, `tests/`, `scripts/`, `docs/`, `Makefile`): **MIT** — see [`LICENSE`](LICENSE).
+- **Engine patches** in `src/patches/` apply to GPL-2.0-or-later doomgeneric code and retain its license.
 - **Compiled `idrex` binaries:** **GPL-2.0** (linked against `ozkl/doomgeneric`).
 - **Game data:** Free IWADs are fetched at build time under their respective licenses (e.g. Freedoom: BSD-3-Clause; Doom Shareware: id Software shareware; Hacx 1.2: freeware). Commercial IWADs are not included.

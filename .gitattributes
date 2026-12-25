@@ -1,0 +1,2 @@
+# Engine patches preserve whitespace from the pinned source verbatim.
+src/patches/*.patch whitespace=-blank-at-eol,-space-before-tab

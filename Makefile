@@ -36,8 +36,6 @@ DOOM_OBJS_NAMES := \
 
 DOOM_OBJS := $(addprefix $(OBJDIR)/doom/,$(DOOM_OBJS_NAMES))
 
-FREE_WADS := $(shell awk '{print $$2}' scripts/wads.sha256)
-
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 AUDIO_CLIENT_TARGET := idrex_audio
@@ -65,7 +63,7 @@ bundled-wads:
 install: all bundled-wads
 	install -d "$(BINDIR)" "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(REX_CONFIG_DIR)"
 	install -m 755 idrex rex_gfx_bench $(AUDIO_CLIENT_TARGET) "$(BINDIR)/"
-	install -m 644 $(addprefix wads/,$(FREE_WADS)) "$(DATADIR)/wads/"
+	@./scripts/fetch_deps.sh --install-wads "$(DATADIR)"
 	install -m 644 rex/idrex.lua "$(REX_CONFIG_DIR)/idrex.lua"
 	@echo ""
 	@echo "[install] Installed idrex, rex_gfx_bench$(if $(AUDIO_CLIENT_TARGET), & $(AUDIO_CLIENT_TARGET),) to $(BINDIR)"
@@ -87,9 +85,9 @@ update:
 
 uninstall:
 	rm -f "$(BINDIR)/idrex" "$(BINDIR)/rex_gfx_bench" "$(BINDIR)/idrex_audio" "$(REX_CONFIG_DIR)/idrex.lua"
-	@for w in $(FREE_WADS); do rm -f "$(DATADIR)/wads/$$w"; done
+	@./scripts/fetch_deps.sh --uninstall-wads "$(DATADIR)"
 	@rmdir "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(DATADIR)" 2>/dev/null || true
-	@echo "[uninstall] Removed binaries, Rex action, and bundled free WADs (user WADs/saves preserved)."
+	@echo "[uninstall] Removed binaries, Rex action, and unchanged managed WADs."
 
 rex_gfx_bench: $(COMMON_OBJS) $(BENCH_OBJ)
 	@echo "[link] $@"
@@ -129,9 +127,23 @@ $(DOOM_OBJS) $(SRC_OBJS): Makefile
 $(OBJDIR)/doom/d_main.o: DOOM_FLAGS += -DM_GetSaveGameDir=idrex_save_dir
 $(OBJDIR)/doom/i_system.o: DOOM_FLAGS += -DI_Error=idrex_engine_error
 
-$(OBJDIR)/doom/%.o: $(DOOM_DIR)/%.c | $(OBJDIR)/doom
+# Patch only the build copy. A revision change that no longer matches must
+# fail the build instead of silently reverting to the upstream save behavior.
+PATCHED_OBJS := $(OBJDIR)/doom/g_game.o
+$(OBJDIR)/doom/%.c: $(DOOM_DIR)/%.c src/patches/%.patch | $(OBJDIR)/doom
+	patch -s -f -F 0 -r $@.rej -o $@.tmp $< < src/patches/$*.patch
+	mv $@.tmp $@
+
+define compile_doom
 	@echo "[cc] $<"
 	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(DOOM_FLAGS) -MMD -MP -w -c $< -o $@
+endef
+
+$(PATCHED_OBJS): $(OBJDIR)/doom/%.o: $(OBJDIR)/doom/%.c
+	$(compile_doom)
+
+$(OBJDIR)/doom/%.o: $(DOOM_DIR)/%.c | $(OBJDIR)/doom
+	$(compile_doom)
 
 $(OBJDIR)/src $(OBJDIR)/doom:
 	mkdir -p $@

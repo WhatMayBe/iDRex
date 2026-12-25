@@ -31,14 +31,19 @@ fetch_engine() {
     fi
 }
 
-verify_wad() {
-    local file="$1" expected="$2" result
+wad_digest() {
+    local file="$1" result
     if command -v sha256sum >/dev/null 2>&1; then
         result=$(sha256sum < "$file")
     else
         result=$(shasum -a 256 < "$file")
     fi
-    if [ "${result%% *}" != "$expected" ]; then
+    printf '%s\n' "${result%% *}"
+}
+
+verify_wad() {
+    local file="$1" expected="$2"
+    if [ "$(wad_digest "$file")" != "$expected" ]; then
         echo "[deps] SHA-256 mismatch for $file. Check scripts/wads.sha256 or move the file aside to retry." >&2
         exit 1
     fi
@@ -94,9 +99,56 @@ fetch_wads() {
     done < scripts/wads.sha256
 }
 
+# Only paths from the pinned manifest are eligible. The receipt records
+# exactly what we installed last time, including across a bundled update.
+sync_wads() {
+    local action="$1" data="$2" wad checksum file previous current
+    local receipt="$data/.installed-wads.sha256"
+    if [ "$action" = install ]; then
+        stage=$(mktemp -d "$data/wads/.install.XXXXXX")
+        : > "$stage/receipt"
+    elif [ ! -f "$receipt" ]; then
+        return
+    fi
+    while read -r checksum wad; do
+        file="$data/wads/$wad"
+        current=""
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            previous=""
+            if [ -f "$receipt" ]; then
+                previous=$(awk -v name="$wad" '$2 == name { print $1; exit }' "$receipt")
+            fi
+            if [ -z "$previous" ] || [ -L "$file" ] || [ ! -f "$file" ] ||
+               ! current=$(wad_digest "$file") || [ "$current" != "$previous" ]; then
+                echo "[$action] Preserving local WAD $file"
+                continue
+            fi
+            if [ "$action" = uninstall ]; then
+                rm -f "$file"
+                continue
+            fi
+        fi
+        if [ "$action" = install ]; then
+            if [ "$current" != "$checksum" ]; then
+                install -m 644 "wads/$wad" "$stage/$wad"
+                verify_wad "$stage/$wad" "$checksum"
+                mv "$stage/$wad" "$file"
+            fi
+            printf '%s  %s\n' "$checksum" "$wad" >> "$stage/receipt"
+        fi
+    done < scripts/wads.sha256
+    if [ "$action" = install ]; then
+        mv "$stage/receipt" "$receipt"
+    else
+        rm -f "$receipt"
+    fi
+}
+
 case "${1:-}" in
     --engine-only) fetch_engine ;;
+    --install-wads) sync_wads install "$2" ;;
+    --uninstall-wads) sync_wads uninstall "$2" ;;
     --wads-only|--freedoom-only) fetch_wads "$1" ;;
     "") fetch_engine; fetch_wads --wads-only ;;
-    *) echo "usage: $0 [--engine-only|--wads-only|--freedoom-only]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--engine-only|--wads-only|--freedoom-only|--install-wads DIR|--uninstall-wads DIR]" >&2; exit 2 ;;
 esac

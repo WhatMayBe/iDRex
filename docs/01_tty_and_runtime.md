@@ -51,6 +51,8 @@ Directory aliases are deduplicated. The header identifies each WAD as a base gam
 
 [rex_saves.c](../src/rex_saves.c) computes a content identifier from the length and bytes of each loaded WAD in engine order. It uses the engine's existing SHA-1 implementation for identification. The default path is `$XDG_DATA_HOME/idrex/saves/<id>/`, `$HOME/.local/share/idrex/saves/<id>/`, or `./.savegame/<id>/` when neither home is available. An explicit `--save-dir PATH` bypasses grouping for both read and write access. Legacy slots are never copied automatically.
 
+A [build-time patch](../src/patches/g_game.patch) routes menu saves and quicksaves through `idrex_write_save`. The engine still serializes the original format. Each write gets a unique temporary file beside its destination. Write, size, flush, sync, and close checks all precede a single rename. An error preserves the old slot, refreshes the menu, and shows an in-game dialog. The log includes the path and error. Concurrent successful writes to the same slot still follow last-writer-wins behavior.
+
 ## Build and installation
 
 The [Makefile](../Makefile) orders engine checkout before compilation and tracks headers for both first-party and upstream objects. `make engine` checks the pinned revision. `make bundled-wads` stages missing downloads and verifies the extracted contents against [the manifest](../scripts/wads.sha256). `make deps` performs both tasks.
@@ -61,4 +63,4 @@ The [Makefile](../Makefile) orders engine checkout before compilation and tracks
 | `$(PREFIX)/share/idrex/wads` | Only the five entries in the bundled WAD manifest |
 | `$(REX_CONFIG_DIR)/idrex.lua` | The standalone launcher |
 
-`PREFIX` defaults to `$HOME/.local` and `REX_CONFIG_DIR` to `$HOME/.config/rex`. Uninstall removes the installed binaries, launcher, and bundled names. It only removes empty directories. See [setup and testing](../README.md) for commands.
+`PREFIX` defaults to `$HOME/.local` and `REX_CONFIG_DIR` to `$HOME/.config/rex`. The installer records only files it creates in `$(PREFIX)/share/idrex/.installed-wads.sha256`. A bundled file is eligible for replacement or removal only when its current contents match the last installed digest. Missing receipts, symlinks, and changed files are treated as local copies. Uninstall also removes the binaries and launcher, then removes empty directories. See [setup and testing](../README.md) for commands.
