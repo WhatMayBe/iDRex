@@ -7,6 +7,7 @@ _Static_assert(CAPACITY % REX_AUDIO_CHUNK_FRAMES == 0, "PCM writes must not stra
 
 void playback_reset(audio_playback_t *p, int fixed_ms) {
     p->read_idx = p->write_idx = p->buffered_frames = 0;
+    p->device_frames = REX_AUDIO_CHUNK_FRAMES;
     p->fraction = 0;
     p->playing = 0;
     p->priming = !fixed_ms;
@@ -17,7 +18,13 @@ void playback_reset(audio_playback_t *p, int fixed_ms) {
 }
 
 static size_t target_frames(const audio_playback_t *p) {
-    return REX_AUDIO_RATE * p->jitter.target_ms / 1000;
+    size_t target = REX_AUDIO_RATE * p->jitter.target_ms / 1000;
+    /* An unaligned device can ask for a whole block just before the
+     * next packet. A one-packet fixed target alone cannot cover it. */
+    size_t minimum = p->device_frames + REX_AUDIO_CHUNK_FRAMES;
+    if (p->fixed_ms && p->device_frames != REX_AUDIO_CHUNK_FRAMES && target < minimum)
+        return minimum;
+    return target;
 }
 
 void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms) {
@@ -34,8 +41,13 @@ void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms) {
 
     /* Lowering an adaptive target must not move the overflow limit through
      * already queued audio. Let playback_step drain the excess gradually. */
-    int limit_ms = (p->fixed_ms ? p->fixed_ms : JITTER_MAX_MS) + 60;
-    size_t limit = REX_AUDIO_RATE * limit_ms / 1000;
+    size_t limit = p->fixed_ms ? target_frames(p) : REX_AUDIO_RATE * JITTER_MAX_MS / 1000;
+    limit += 3 * REX_AUDIO_CHUNK_FRAMES;
+    /* A large device slice collects several packets between reads. Always
+     * leave a free slot for the next write before deciding what to trim. */
+    if (p->device_frames > REX_AUDIO_CHUNK_FRAMES)
+        limit += p->device_frames - REX_AUDIO_CHUNK_FRAMES;
+    if (limit > CAPACITY - REX_AUDIO_CHUNK_FRAMES) limit = CAPACITY - REX_AUDIO_CHUNK_FRAMES;
     if (p->buffered_frames > limit) {
         size_t drop = p->buffered_frames - (p->fixed_ms ? target_frames(p) : limit);
         p->read_idx = (p->read_idx + drop) % CAPACITY;
@@ -44,34 +56,64 @@ void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms) {
     }
 }
 
-void playback_render(audio_playback_t *p, int16_t *dst, double now_ms) {
+/* A packet represents 20 ms of audio but arrives at one instant. Estimate
+ * how much time the buffered packets span, including the part of the next
+ * interval that has already elapsed. Leave one device pull in hand. For
+ * larger pulls the sender needs whole packets to replace that slice. */
+static size_t startup_padding(const audio_playback_t *p, size_t target, double now_ms) {
+    size_t frames = p->device_frames;
+    size_t packet = REX_AUDIO_CHUNK_FRAMES;
+    size_t lead = frames > packet ? ((frames + packet - 1) / packet) * packet : frames;
+    double elapsed = (now_ms - p->last_packet_ms) * REX_AUDIO_RATE / 1000;
+    double span = p->buffered_frames - packet + elapsed;
+    double wait = target + lead - span;
+    if (wait <= 0) return 0;
+    return wait >= frames ? frames : (size_t)wait;
+}
+
+void playback_render_frames(audio_playback_t *p, int16_t *dst, size_t frames, double now_ms) {
+    if (frames == 0) return;
+    if (frames > CAPACITY / 2) {
+        memset(dst, 0, frames * REX_AUDIO_CHANNELS * sizeof(*dst));
+        return;
+    }
+    p->device_frames = frames;
     size_t target = target_frames(p);
     if (!p->playing) {
-        /* Six packets span just five arrival intervals. At startup give the
-         * next packet one interval to arrive, unless it is already queued. */
-        size_t needed = target;
-        if (p->priming && now_ms - p->last_packet_ms < 20) needed += REX_AUDIO_CHUNK_FRAMES;
+        /* Keep packet-aligned output on the original whole-packet schedule. */
+        size_t needed = target > frames ? target : frames;
+        if (p->priming && frames == REX_AUDIO_CHUNK_FRAMES && now_ms - p->last_packet_ms < 20)
+            needed += REX_AUDIO_CHUNK_FRAMES;
         if (p->buffered_frames < needed) {
-            memset(dst, 0, REX_AUDIO_CHUNK_BYTES);
+            memset(dst, 0, frames * REX_AUDIO_CHANNELS * sizeof(*dst));
             return;
+        }
+        if (p->priming && frames != REX_AUDIO_CHUNK_FRAMES) {
+            /* Begin partway through a slice instead of rounding the wait
+             * up to another callback and delaying the whole stream. */
+            size_t pad = startup_padding(p, target, now_ms);
+            memset(dst, 0, pad * REX_AUDIO_CHANNELS * sizeof(*dst));
+            if (pad == frames) return;
+            dst += pad * REX_AUDIO_CHANNELS;
+            frames -= pad;
         }
         p->priming = 0;
         p->playing = 1;
     }
-    if (p->buffered_frames < REX_AUDIO_CHUNK_FRAMES) {
+    if (p->buffered_frames < frames) {
         p->playing = 0;
         p->underrun_pending = 1;
         p->underruns++;
-        memset(dst, 0, REX_AUDIO_CHUNK_BYTES);
+        memset(dst, 0, frames * REX_AUDIO_CHANNELS * sizeof(*dst));
         return;
     }
 
     /* Automatic mode targets the reserve after this callback. Counting
-     * the chunk we are about to submit leaves the next callback 20 ms short. */
+     * the slice we are about to submit leaves the next callback short. */
     size_t queued = p->buffered_frames;
-    if (!p->fixed_ms) queued -= REX_AUDIO_CHUNK_FRAMES;
+    if (!p->fixed_ms) queued -= frames;
     double step = playback_step(queued * 1000.0 / REX_AUDIO_RATE, target * 1000.0 / REX_AUDIO_RATE);
-    for (size_t i = 0; i < REX_AUDIO_CHUNK_FRAMES; i++) {
+    for (size_t i = 0; i < frames; i++) {
         size_t next = p->buffered_frames > 1 ? (p->read_idx + 1) % CAPACITY : p->read_idx;
         for (size_t ch = 0; ch < REX_AUDIO_CHANNELS; ch++) {
             int a = p->ring[p->read_idx * REX_AUDIO_CHANNELS + ch];

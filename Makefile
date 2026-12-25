@@ -40,7 +40,7 @@ UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 AUDIO_CLIENT_TARGET := idrex_audio
 AUDIO_CLIENT_OBJ    := $(OBJDIR)/src/idrex_audio.o
-AUDIO_CLIENT_LIBS   := -framework AudioToolbox -lpthread
+AUDIO_CLIENT_LIBS   := -framework AudioToolbox -framework AudioUnit -lpthread
 else
 AUDIO_CLIENT_TARGET :=
 endif
@@ -189,7 +189,7 @@ clean:
 .PHONY: test test-bundled test-maps release-check
 $(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o \
                      $(OBJDIR)/src/video_rate.o $(OBJDIR)/src/audio_playback.o src/frame_pacer.h \
-                     src/audio_jitter.h src/audio_playback.h src/rex_sound.h src/video_rate.h
+                     src/audio_jitter.h src/audio_playback.h src/audio_inbox.h src/rex_sound.h src/video_rate.h
 	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
 
 $(OBJDIR)/test_audio_server: tests/audio_server.c $(OBJDIR)/src/rex_audio_srv.o \

@@ -29,20 +29,26 @@ A slow client can miss a chunk when the socket accepts no bytes. A partial audio
 | Behavior | Native macOS | Browser |
 | --- | --- | --- |
 | Source | [idrex_audio.c](../src/idrex_audio.c) and [audio_playback.c](../src/audio_playback.c) | [player.html](../web/player.html), embedded by the Makefile |
-| Output | CoreAudio with three 20 ms AudioQueue buffers | AudioWorklet with linear interpolation to the browser's sample rate |
+| Output | Three 20 ms AudioQueue buffers by default, or direct CoreAudio output with `--low-latency` | AudioWorklet with linear interpolation to the browser's sample rate |
 | Start | `idrex_audio --port 1993` | `idrex --audio-open`, then click **Start Audio** |
 | Manual buffer | `--buffer-ms N` from 20 to 500 ms | Disable automatic adjustment and select 40 to 160 ms |
 | Diagnostics | `--no-output` measures transport without opening an audio device. `--duration N` limits the run. | The player shows buffer depth, packet rate, jitter, gaps, underruns, and overruns. |
 
-Both receivers start in automatic mode with a **120 ms target**. Six 20 ms packets normally arrive over just 100 ms. For the first playback on each connection, the receiver fills to its target and waits for one more packet or 20 ms, whichever comes first. Manual playback and refills after an underrun start as soon as the target is full.
+Both receivers start in automatic mode with a **120 ms target**. Six 20 ms packets normally arrive over just 100 ms. On each new connection, the default native and browser players fill to the target and wait for one more packet or 20 ms, whichever comes first. Manual playback and refills after an underrun start as soon as the target is full.
 
 [The native policy](../src/audio_jitter.h) and the browser's `adapt` function respond to each late arrival before queuing its samples. Each full 10 ms beyond the expected 20 ms interval calls for another 20 ms above the 40 ms minimum, up to 160 ms. An underrun requests at least one step up, subject to the same ceiling. Early catch-up packets never raise the target. Four consecutive windows of 50 intervals with lower demand and no underruns let the target fall by 20 ms. The reported jitter percentiles still describe absolute timing deviations. A small percentile can hide a gap long enough to drain the queue.
 
-The native receiver starts its CoreAudio queue before connecting and reports how long startup took. Starting the device can take longer than the entire jitter buffer. The queue plays silence until enough samples arrive. It stays active during connection retries, so use `--connect-timeout` to bound the wait. Callbacks returning buffers during shutdown do not count as playback underruns. With `--no-output`, the receiver skips device setup entirely.
+The native receiver starts CoreAudio before connecting and reports how long startup took. Starting the device can take longer than the entire jitter buffer. The device plays silence until enough samples arrive. It stays active during connection retries, so use `--connect-timeout` to bound the wait. Callbacks returning buffers during shutdown do not count as playback underruns. With `--no-output`, the receiver skips device setup entirely.
 
-During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Automatic mode estimates how much audio will remain after each output callback. This excludes the 20 ms going to CoreAudio or the current browser output block. Automatic playback keeps at most 220 ms of audio and discards only the oldest samples above that limit. This lets the queue drain gradually when the target falls. Gaps longer than the available audio can still interrupt playback. Manual mode trims back to the selected target if the queue exceeds it by more than 60 ms.
+During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Automatic mode estimates how much audio will remain after each output callback. This excludes the current output block. Automatic playback normally keeps at most 220 ms of audio and discards only the oldest samples above that limit. This lets the queue drain gradually when the target falls. Gaps longer than the available audio can still interrupt playback. Manual mode normally trims back to the selected target if the queue exceeds it by more than 60 ms.
 
 The buffer target describes only the receiving queue. Mixing, tunnel traffic, and device scheduling add latency. Reducing video traffic with `--fps 25` can help on a congested link.
+
+### Direct Mac output
+
+`idrex_audio --low-latency` lets the default output AudioUnit request samples directly, bypassing the three queued output buffers. The [packet inbox](../src/audio_inbox.h) passes original arrival times and PCM to the device callback without taking a lock. Reconnecting invalidates pending packets. If AudioUnit setup fails, the receiver reports the failure and starts AudioQueue.
+
+When a device requests a different number of frames than a network packet, the first callback can start partway through its output block to keep a full block in reserve. Large blocks get extra room for packets that arrive between callbacks. In manual mode the effective minimum for these devices is one output block plus one packet. Leave automatic adjustment on when testing latency over a tunnel.
 
 ## Recovery and lifetime
 
@@ -56,7 +62,7 @@ A block watcher stops both processes when the game closes. The supervisor retrie
 
 ## Historical measurements
 
-The original five-second Freedoom E1M6 runs used a fixed 70 ms target, four to eight active voices, and no server-side drops. These are baseline transport measurements. End-to-end audio latency with adaptive buffering still needs measurement on real devices.
+The original five-second Freedoom E1M6 runs used a fixed 70 ms target, four to eight active voices, and no server-side drops. These are baseline transport measurements. See the [release checks](05_release_checks.md#concurrent-native-audio) for measuring latency at the speakers.
 
 ### Local (`127.0.0.1`)
 

@@ -1,7 +1,7 @@
 #ifndef AUDIO_JITTER_H
 #define AUDIO_JITTER_H
 
-/* Network-thread policy, shared in behavior with the browser player. The
+/* Packet arrival policy, shared in behavior with the browser player. The
  * producer still sends 20 ms chunks so older receivers remain compatible. */
 #define JITTER_WINDOW 50
 #define JITTER_START_MS 120

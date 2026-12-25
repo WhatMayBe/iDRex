@@ -1,5 +1,6 @@
 /* A pipe and a manual clock let us split terminal input at every byte. */
 #include "audio_playback.h"
+#include "audio_inbox.h"
 #include "doomkeys.h"
 #include "frame_pacer.h"
 #include "kitty_gfx.h"
@@ -8,6 +9,7 @@
 #include "video_rate.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -297,27 +299,114 @@ static void test_playback(void) {
     CHECK(p.overruns - dropped == 4 * REX_AUDIO_CHUNK_FRAMES);
 }
 
+static void test_device_playback(void) {
+    audio_inbox_t inbox = {0};
+    audio_playback_t p = {0};
+    int16_t pcm[REX_AUDIO_CHUNK_FRAMES * 2];
+    int16_t out[2048 * 2 + 2];
+    for (int i = 0; i < REX_AUDIO_CHUNK_FRAMES; i++) {
+        pcm[2*i] = 8000;
+        pcm[2*i+1] = -8000;
+    }
+    playback_reset(&p, 0);
+    for (int i = 0; i < 9; i++) inbox_send(&inbox, pcm, i * 20);
+    inbox_drain(&inbox, &p);
+    CHECK(p.jitter.target_ms == 120 && p.last_packet_ms == 160);
+    /* Try a sub-packet, a non-divisor, and a multi-packet device request.
+     * Guard both ends, and check every channel in the requested region. */
+    size_t sizes[] = {0, 1, 147, 235, 256, 512, 1024};
+    for (size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+        size_t n = sizes[i];
+        memset(out, 0, sizeof(out));
+        out[0] = out[n*2+1] = 42;
+        playback_render_frames(&p, out+1, n, 160);
+        CHECK(out[0] == 42 && out[n*2+1] == 42);
+        for (size_t j = 0; j < n; j++) CHECK(out[2*j+1] == 8000 && out[2*j+2] == -8000);
+    }
+    CHECK(p.playing && p.underruns == 0 && p.overruns == 0);
+
+    /* A reconnect discards both buffered and in-flight samples, even if
+     * the producer has already started queuing the new stream. */
+    inbox_send(&inbox, pcm, 190);
+    inbox_reset(&inbox);
+    pcm[0] = 1234;
+    inbox_send(&inbox, pcm, 1000);
+    inbox_drain(&inbox, &p);
+    CHECK(p.buffered_frames == REX_AUDIO_CHUNK_FRAMES && p.last_packet_ms == 1000);
+    CHECK(p.ring[0] == 1234 && !p.playing && p.jitter.count == 0);
+    memset(out, 1, sizeof(out));
+    playback_render_frames(&p, out, 235, 1020);
+    for (int j = 0; j < 235 * 2; j++) CHECK(out[j] == 0);
+    CHECK(out[470] != 0 && p.underruns == 0);
+
+    /* Seven packets span 120 ms. A pull at 130 ms has 220.5 more
+     * frames of lead, so playback can start inside this 256-frame slice. */
+    playback_reset(&p, 0);
+    for (int i = 0; i < 7; i++) playback_receive(&p, pcm, i * 20);
+    playback_render_frames(&p, out, 256, 130);
+    CHECK(p.playing && out[34 * 2] == 0 && out[35 * 2] == 1234 && out[511] == -8000);
+
+    /* Wrapping the counters must neither reorder packets nor overwrite
+     * unread data when the producer fills the queue. */
+    inbox.written = inbox.read = UINT_MAX - 2;
+    playback_reset(&p, 500);
+    for (unsigned i = 0; i <= AUDIO_INBOX_SLOTS; i++) {
+        pcm[0] = (int16_t)i;
+        inbox_send(&inbox, pcm, i * 20);
+    }
+    CHECK(inbox.dropped_frames == REX_AUDIO_CHUNK_FRAMES);
+    inbox_drain(&inbox, &p);
+    CHECK(p.last_packet_ms == (AUDIO_INBOX_SLOTS-1) * 20);
+    CHECK(p.ring[0] == 0 && p.ring[REX_AUDIO_CHUNK_FRAMES*2] == 1);
+    inbox_send(&inbox, pcm, 800);
+    inbox_drain(&inbox, &p);
+    CHECK(p.last_packet_ms == 800 && p.fixed_ms == 500);
+
+    /* At 48 kHz two 235-frame pulls can precede the second packet. A
+     * 2048-frame pull can accumulate five packets between reads. Neither
+     * should lose samples on a steady link at the minimum manual target. */
+    size_t pulls[] = {235, 2048};
+    for (size_t k = 0; k < sizeof(pulls)/sizeof(pulls[0]); k++) {
+        p = (audio_playback_t){0};
+        playback_reset(&p, 20);
+        double next_ms = 0;
+        for (int i = 0; i < 1000; ++i) {
+            playback_receive(&p, pcm, i * 20);
+            while (next_ms < (i + 1) * 20) {
+                playback_render_frames(&p, out, pulls[k], next_ms);
+                next_ms += pulls[k] * 1000.0 / REX_AUDIO_RATE;
+            }
+        }
+        CHECK(p.playing && p.underruns == 0 && p.overruns == 0);
+    }
+}
+
 /* Real receiver and interpolation with a virtual device clock. Preserve
  * simultaneous arrivals, then append 40 s of evenly spaced packets. */
 enum { CAPTURE_CHUNKS = 1500, CAPTURE_TRIALS = 5 };
 
-static void replay_audio(const double *times, int phase, int stress) {
+static void replay_audio(const double *times, int phase, int stress, int device_frames) {
     audio_playback_t p = {0};
+    audio_inbox_t inbox = {0};
     playback_reset(&p, 0);
     int16_t chunk[REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHANNELS];
-    int16_t out[REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHANNELS];
+    int16_t out[1024 * REX_AUDIO_CHANNELS];
     for (size_t i = 0; i < sizeof(chunk) / sizeof(chunk[0]); i++) chunk[i] = 8192;
-    int before = failures, callback = phase, played = 0;
+    int before = failures, played = 0;
+    double callback = phase;
+    int frames = device_frames ? device_frames : REX_AUDIO_CHUNK_FRAMES;
     uint64_t underruns = 0, drops = 0;
     double end = times[CAPTURE_CHUNKS - 1];
     for (int i = 0; i < CAPTURE_CHUNKS + 2000; i++) {
         double arrival = i < CAPTURE_CHUNKS ? times[i] : end + 20 * (i - CAPTURE_CHUNKS + 1);
         while (callback < arrival) {
-            playback_render(&p, out, callback);
-            if (out[0] == 8192 && out[REX_AUDIO_CHUNK_FRAMES * 2 - 1] == 8192) played++;
-            callback += 20;
+            if (device_frames) inbox_drain(&inbox, &p);
+            playback_render_frames(&p, out, frames, callback);
+            if (out[0] == 8192 && out[frames * 2 - 1] == 8192) played += frames;
+            callback += frames * 1000.0 / REX_AUDIO_RATE;
         }
-        playback_receive(&p, chunk, arrival);
+        if (device_frames) inbox_send(&inbox, chunk, arrival);
+        else playback_receive(&p, chunk, arrival);
         CHECK(p.jitter.target_ms >= 40 && p.jitter.target_ms <= 160);
         CHECK(p.buffered_frames <= 11 * REX_AUDIO_CHUNK_FRAMES);
         if (i == CAPTURE_CHUNKS - 1) {
@@ -326,21 +415,21 @@ static void replay_audio(const double *times, int phase, int stress) {
             if (stress) {
                 /* Gaps up to 348 ms exceed the queue. Bound interruptions
                  * and limit discarded audio to 1.1 seconds across the run. */
-                CHECK(played * 20 >= 28000);
+                CHECK(played >= 28 * REX_AUDIO_RATE);
                 CHECK(underruns <= 12);
                 CHECK(drops <= 55 * REX_AUDIO_CHUNK_FRAMES);
             } else {
-                CHECK(played * 20 >= end - 250);
+                CHECK(played * 1000.0 / REX_AUDIO_RATE >= end - 250);
                 CHECK(underruns == 0 && drops == 0);
             }
         }
     }
-    CHECK(p.underruns == underruns && p.overruns == drops);
+    CHECK(p.underruns == underruns && p.overruns == drops && inbox.dropped_frames == 0);
     CHECK(p.jitter.target_ms == 40);
     CHECK(p.buffered_frames <= 4 * REX_AUDIO_CHUNK_FRAMES);
     if (failures != before) {
-        fprintf(stderr, "Replay %.3f ms, phase %d ms: %llu underruns, %llu dropped frames\n",
-                end, phase, (unsigned long long)underruns, (unsigned long long)drops);
+        fprintf(stderr, "Replay %.3f ms, phase %d ms, %d frames: %llu underruns, %llu dropped frames\n",
+                end, phase, frames, (unsigned long long)underruns, (unsigned long long)drops);
     }
 }
 
@@ -370,13 +459,66 @@ static void test_captured_audio(void) {
                 return;
             }
         }
-        for (int phase = 0; phase < 20; phase += 5) replay_audio(times[t], phase, t == 3);
+        for (int phase = 0; phase < 20; phase += 5) {
+            replay_audio(times[t], phase, t == 3, 0);
+            replay_audio(times[t], phase, t == 3, 256);
+            replay_audio(times[t], phase, t == 3, 235);
+        }
     }
+    /* Some devices pull more than two packets at a time. Starting after
+     * just six packets drains the ring before the seventh arrives. */
+    replay_audio(times[0], 4, 0, 940);
+    replay_audio(times[0], 37, 0, 1024);
     /* A late connection batches the first 100 ms of the first trace. */
     for (int i = 0; i < CAPTURE_CHUNKS; i++) {
         times[0][i] = times[0][i] < 100 ? 0 : times[0][i] - 100;
     }
-    replay_audio(times[0], 0, 0);
+    replay_audio(times[0], 0, 0, 0);
+    replay_audio(times[0], 0, 0, 256);
+}
+
+/* A real 156 ms gap arrives before the rate controller has had time to
+ * build a reserve. Sweep the device phase, including pulls that straddle
+ * the end of the gap by less than one frame. */
+static void test_device_startup(void) {
+    FILE *file = fopen("tests/fixtures/pcm-startup.csv", "r");
+    CHECK(file != NULL);
+    if (!file) return;
+    char line[64];
+    CHECK(fgets(line, sizeof(line), file) && !strcmp(line, "arrival_ms\n"));
+    double times[160];
+    for (int i = 0; i < 160; i++) {
+        if (fscanf(file, "%lf", &times[i]) != 1 ||
+            !(times[i] <= 3300 && (i ? times[i] >= times[i-1] : times[i] == 0))) {
+            CHECK(0 && "invalid startup timing fixture");
+            fclose(file);
+            return;
+        }
+    }
+    fclose(file);
+    int16_t pcm[REX_AUDIO_CHUNK_FRAMES * 2], out[2048 * 2];
+    for (size_t i = 0; i < sizeof(pcm)/sizeof(pcm[0]); i++) pcm[i] = 8000;
+    int sizes[] = {235, 256, 512, 940, 1024, 2048};
+    for (size_t k = 0; k < sizeof(sizes)/sizeof(sizes[0]); k++) {
+        int frames = sizes[k];
+        double period = frames * 1000.0 / REX_AUDIO_RATE;
+        for (int phase = 0; phase < 20; phase++) {
+            audio_inbox_t inbox = {0};
+            audio_playback_t p = {0};
+            playback_reset(&p, 0);
+            double next = phase * period / 20;
+            for (int i = 0; i < 160; i++) {
+                while (next < times[i]) {
+                    inbox_drain(&inbox, &p);
+                    playback_render_frames(&p, out, frames, next);
+                    if (next >= 250) CHECK(out[0] == 8000 && out[frames*2-1] == 8000);
+                    next += period;
+                }
+                inbox_send(&inbox, pcm, times[i]);
+            }
+            CHECK(p.underruns == 0 && p.overruns == 0 && inbox.dropped_frames == 0);
+        }
+    }
 }
 
 static void test_pacing(void) {
@@ -520,7 +662,9 @@ int main(void) {
     test_video_rate();
     test_jitter();
     test_playback();
+    test_device_playback();
     test_captured_audio();
+    test_device_startup();
     test_resize(0);
     test_resize(1);
     close(fds[0]);

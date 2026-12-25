@@ -8,7 +8,7 @@
  * Times are milliseconds on the same monotonic clock. */
 typedef struct {
     int16_t ring[REX_AUDIO_RATE * REX_AUDIO_CHANNELS];
-    size_t read_idx, write_idx, buffered_frames;
+    size_t read_idx, write_idx, buffered_frames, device_frames;
     double fraction;
     int priming, playing;
     int fixed_ms;
@@ -22,7 +22,10 @@ typedef struct {
 void playback_reset(audio_playback_t *p, int fixed_ms);
 /* Receive one complete chunk, or NULL for transport-only diagnostics. */
 void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms);
-/* Fill one output chunk with interpolated stereo PCM or silence. */
-void playback_render(audio_playback_t *p, int16_t *dst, double now_ms);
+/* Device callbacks need not align to the 441-frame wire packets. */
+void playback_render_frames(audio_playback_t *p, int16_t *dst, size_t frames, double now_ms);
+static inline void playback_render(audio_playback_t *p, int16_t *dst, double now_ms) {
+    playback_render_frames(p, dst, REX_AUDIO_CHUNK_FRAMES, now_ms);
+}
 
 #endif

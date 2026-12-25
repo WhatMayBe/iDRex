@@ -34,7 +34,7 @@ The [smoke test](../tests/smoke_rex.py) creates a temporary session and a privat
 
 ## Replaying audio timings
 
-`make test` runs the native playback code on a virtual 20 ms clock. With Node.js installed it also runs the embedded AudioWorklet with 128-frame callbacks at 48 kHz. Neither replay opens a sound device. To run just these tests from the checkout, use the following commands.
+`make test` runs the native playback code with a virtual device pulling 441, 235, or 256 source frames at a time. With Node.js installed it also runs the embedded AudioWorklet with 128-frame callbacks at 48 kHz. Neither replay opens a sound device. To run just these tests from the checkout, use the following commands.
 
 ```sh
 make build/test_core && build/test_core
@@ -45,9 +45,13 @@ node tests/test_player.js
 
 The stress capture includes a 348 ms gap, longer than the queue. The tests bound the interruptions and discarded audio, then require a return to a 40 ms target without further losses during 40 seconds of steady delivery.
 
+The [startup capture](../tests/fixtures/pcm-startup.csv) contains the first 160 packet times from a separate two-Mac run. A 156 ms gap near the third second exposed early playback on some devices. Native tests replay it at 20 initial offsets for each of six callback sizes from 235 through 2,048 frames. They check for unexpected silence, underruns, and discarded samples.
+
 ## Concurrent native audio
 
-On a Mac with an output device, run `IDREX_TEST_COREAUDIO=1 make -j4 release-check` to include a silent hardware test. It feeds two receivers at the normal packet rate, stops one early, and checks both reports for lost frames and underruns. Leave the variable unset for headless builds.
+On a Mac with an output device, run `IDREX_TEST_COREAUDIO=1 make -j4 release-check` to include silent hardware tests. They feed two receivers at the normal packet rate, stop one early, and check both reports for lost frames and underruns. They also check that `--low-latency` starts AudioUnit and recovers from a disconnect mid-packet. Leave the variable unset for headless builds.
+
+For an acoustic comparison, hold the map, weapon, device, volume, and video settings constant. Warm up both receivers on one forwarded stream. Alternate isolated shots between receivers, sending silence to the other one. With consent, time each physical key-down and match the first PCM packet of the effect against the microphone signal on the same monotonic clock. Report the sample count, median, slowest shot, underruns, and dropped frames for each mode. Check the output path separately with simultaneous distinct reference pulses on identical packet timings.
 
 From a Mac with `idrex_audio` built, run the [audio smoke test](../tests/smoke_audio.py) against a Rex host with `~/.local/bin/idrex` and Freedoom Phase 1 installed.
 

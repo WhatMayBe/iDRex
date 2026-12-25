@@ -73,6 +73,16 @@ class ReceiverTests(unittest.TestCase):
         self.assertIn("chunks=1", out)
         self.assertIn("buffer=70ms", out)
 
+    def test_no_output_still_suppresses_low_latency_device(self):
+        proc, conn = self.connect("--low-latency", "--exit-on-eof")
+        conn.sendall(CHUNK)
+        conn.close()
+        _, out = proc.communicate(timeout=2)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("adaptive=1 output=none", out)
+        self.assertIn("chunks=1 reconnects=0", out)
+        self.assertNotIn("CoreAudio ready", out)
+
     def test_bursts_increase_adaptive_target(self):
         proc, conn = self.connect("--connect-timeout", "2")
         conn.sendall(CHUNK)
@@ -128,6 +138,24 @@ class ReceiverTests(unittest.TestCase):
         self.assertIn("timed out waiting for a complete audio packet", out)
         self.assertIn("chunks=0", out)
         self.assertIn("underruns=0 overruns=0", out)
+
+    @unittest.skipUnless(os.environ.get("IDREX_TEST_COREAUDIO") == "1", "requires a Mac output device")
+    def test_low_latency_playback_after_reconnect(self):
+        proc, conn = self.connect("--low-latency", "--connect-timeout", "3", output=True)
+        conn.sendall(CHUNK * 2 + CHUNK[:13])
+        conn.close()
+        with self.server.accept()[0] as replacement:
+            start = time.monotonic()
+            for i in range(65):
+                replacement.sendall(CHUNK)
+                time.sleep(max(0, start + (i + 1) * 0.02 - time.monotonic()))
+            proc.terminate()
+            _, out = proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("(AudioUnit)", out)
+        self.assertIn("chunks=67 reconnects=1", out)
+        self.assertRegex(out, r"buf=[1-9][0-9]*\.")
+        self.assertIn("underruns=0 overruns=0 non_silent=0.0%", out)
 
     @unittest.skipUnless(os.environ.get("IDREX_TEST_COREAUDIO") == "1", "requires a Mac output device")
     def test_simultaneous_coreaudio_start_and_stop(self):

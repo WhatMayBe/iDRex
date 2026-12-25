@@ -1,7 +1,8 @@
-#include "audio_playback.h"
+#include "audio_inbox.h"
 #include "rex_args.h"
 
 #include <AudioToolbox/AudioToolbox.h>
+#include <AudioUnit/AudioUnit.h>
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
@@ -34,6 +35,13 @@ static _Atomic int g_stop;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static audio_playback_t g_audio;
+/* In AudioUnit mode only the render thread touches the playback state.
+ * The network thread supplies packets and reads diagnostic snapshots. */
+static audio_inbox_t g_inbox;
+static atomic_uint g_render_frames, g_render_target;
+static atomic_ullong g_render_underruns, g_render_overruns;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
+               "The output callback requires lock-free counters");
 static uint64_t g_chunks_rx = 0;
 static uint64_t g_non_silent_chunks = 0;
 static uint64_t g_bytes_rx = 0;
@@ -73,6 +81,32 @@ static void aq_output_cb(void *userdata, AudioQueueRef aq, AudioQueueBufferRef b
 
     buf->mAudioDataByteSize = CHUNK_BYTES;
     if (!g_stop) AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
+}
+
+static OSStatus render_output(void *context, AudioUnitRenderActionFlags *flags,
+                              const AudioTimeStamp *time, UInt32 bus, UInt32 frames,
+                              AudioBufferList *buffers) {
+    (void)context;
+    (void)flags;
+    (void)time;
+    (void)bus;
+    if (!frames) return noErr;
+    if (!buffers || buffers->mNumberBuffers != 1) return kAudio_ParamError;
+    AudioBuffer *out = &buffers->mBuffers[0];
+    if (!out->mData || frames > out->mDataByteSize / BYTES_PER_FRAME) return kAudio_ParamError;
+    out->mDataByteSize = frames * BYTES_PER_FRAME;
+    if (g_stop) {
+        memset(out->mData, 0, out->mDataByteSize);
+        return noErr;
+    }
+    inbox_drain(&g_inbox, &g_audio);
+    playback_render_frames(&g_audio, out->mData, frames, now_ms());
+    g_render_frames = (unsigned)g_audio.buffered_frames;
+    g_render_underruns = g_audio.underruns;
+    g_render_overruns = g_audio.overruns;
+    /* Keep the last active target across a disconnect. */
+    if (g_audio.last_packet_ms >= 0) g_render_target = g_audio.jitter.target_ms;
+    return noErr;
 }
 
 /* All waits use monotonic deadlines. Poll periodically even for unlimited
@@ -147,13 +181,12 @@ static void print_usage(const char *prog) {
         stderr,
         "idrex_audio %s\n"
         "Usage: %s [--version] [--host HOST] [--port PORT] [--buffer-ms MS] [--duration SECS]\n"
-        "       [--exit-on-eof] [--connect-timeout SECS] [--no-output]\n",
+        "       [--exit-on-eof] [--connect-timeout SECS] [--low-latency] [--no-output]\n",
         IDREX_VERSION, prog
     );
 }
 
-static AudioQueueRef start_coreaudio(void) {
-    double begin_ms = now_ms();
+static AudioStreamBasicDescription pcm_format(void) {
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.mSampleRate = SAMPLE_RATE;
@@ -164,7 +197,47 @@ static AudioQueueRef start_coreaudio(void) {
     fmt.mBitsPerChannel = 16;
     fmt.mBytesPerFrame = BYTES_PER_FRAME;
     fmt.mBytesPerPacket = BYTES_PER_FRAME;
+    return fmt;
+}
 
+static AudioUnit start_output_unit(void) {
+    double begin_ms = now_ms();
+    AudioComponentDescription desc = {
+        .componentType = kAudioUnitType_Output,
+        .componentSubType = kAudioUnitSubType_DefaultOutput,
+        .componentManufacturer = kAudioUnitManufacturer_Apple,
+    };
+    AudioComponent component = AudioComponentFindNext(NULL, &desc);
+    if (!component) return NULL;
+    AudioUnit unit = NULL;
+    AudioStreamBasicDescription fmt = pcm_format();
+    AURenderCallbackStruct cb = {.inputProc = render_output};
+    OSStatus st = AudioComponentInstanceNew(component, &unit);
+    if (st != noErr) goto fail;
+    st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input,
+                              0, &fmt, sizeof(fmt));
+    if (st != noErr) goto fail;
+    st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
+                              0, &cb, sizeof(cb));
+    if (st != noErr) goto fail;
+    st = AudioUnitInitialize(unit);
+    if (st != noErr) goto fail;
+    st = AudioOutputUnitStart(unit);
+    if (st != noErr) {
+        AudioUnitUninitialize(unit);
+        goto fail;
+    }
+    fprintf(stderr, "[idrex_audio] CoreAudio ready in %.1fms (AudioUnit)\n", now_ms() - begin_ms);
+    return unit;
+fail:
+    fprintf(stderr, "idrex_audio: cannot start AudioUnit (%d)\n", (int)st);
+    if (unit) AudioComponentInstanceDispose(unit);
+    return NULL;
+}
+
+static AudioQueueRef start_coreaudio(void) {
+    double begin_ms = now_ms();
+    AudioStreamBasicDescription fmt = pcm_format();
     AudioQueueRef aq = NULL;
     OSStatus st = AudioQueueNewOutput(&fmt, aq_output_cb, NULL, NULL, NULL, 0, &aq);
     if (st != noErr) goto fail;
@@ -196,6 +269,7 @@ int main(int argc, char **argv) {
     int connect_timeout_set = 0;
     int exit_on_eof = 0;
     int no_output = 0;
+    int low_latency = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
@@ -213,6 +287,8 @@ int main(int argc, char **argv) {
             exit_on_eof = 1;
         } else if (strcmp(argv[i], "--no-output") == 0) {
             no_output = 1;
+        } else if (strcmp(argv[i], "--low-latency") == 0) {
+            low_latency = 1;
         } else if (strcmp(argv[i], "--version") == 0) {
             printf("idrex_audio %s\n", IDREX_VERSION);
             return 0;
@@ -240,13 +316,24 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[idrex_audio] target=%s:%d buffer=%dms adaptive=%d output=%s exit_on_eof=%d\n",
             host, port, target_ms, !buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
 
-    /* AudioQueueStart itself can block longer than the jitter buffer. Finish
-     * it before connecting. The callback plays silence until the ring fills. */
-    AudioQueueRef aq = no_output ? NULL : start_coreaudio();
-    if (!no_output && !aq) return 1;
+    /* Device startup itself can block longer than the jitter buffer. */
+    g_render_target = target_ms;
+    AudioUnit unit = NULL;
+    AudioQueueRef aq = NULL;
+    if (!no_output) {
+        if (low_latency) {
+            unit = start_output_unit();
+            if (!unit) fprintf(stderr, "idrex_audio: falling back to AudioQueue\n");
+        }
+        if (!unit) {
+            aq = start_coreaudio();
+            if (!aq) return 1;
+        }
+    }
 
     double start_ms = now_ms();
     double last_report_ms = start_ms;
+    double last_rx_ms = -1;
     int16_t chunk[CHUNK_FRAMES * CHANNELS];
 
     int fd = -1;
@@ -256,7 +343,7 @@ int main(int argc, char **argv) {
     unsigned reconnects = 0;
     int result = 0;
     while (!g_stop && now_ms() < end) {
-        if (g_audio.last_packet_ms < 0 && now_ms() >= connect_by) {
+        if (last_rx_ms < 0 && now_ms() >= connect_by) {
             fprintf(stderr, "idrex_audio: timed out waiting for a complete audio packet\n");
             result = 1;
             break;
@@ -270,40 +357,48 @@ int main(int argc, char **argv) {
         }
 
         double deadline = fmin(end, now_ms() + 5000);
-        if (g_audio.last_packet_ms < 0) deadline = fmin(deadline, connect_by);
+        if (last_rx_ms < 0) deadline = fmin(deadline, connect_by);
         int rc = read_exact(fd, (uint8_t *)chunk, sizeof(chunk), deadline);
         if (rc <= 0) {
             close(fd);
             fd = -1;
             if (g_stop || now_ms() >= end) break;
-            if (g_audio.last_packet_ms >= 0) {
+            if (last_rx_ms >= 0) {
                 if (exit_on_eof) {
                     if (rc < 0) result = 1;
                     break;
                 }
                 connect_by = now_ms() + timeout;
-                pthread_mutex_lock(&g_lock);
-                playback_reset(&g_audio, buffer_ms);
-                pthread_mutex_unlock(&g_lock);
+                last_rx_ms = -1;
+                if (unit) {
+                    inbox_reset(&g_inbox);
+                } else {
+                    pthread_mutex_lock(&g_lock);
+                    playback_reset(&g_audio, buffer_ms);
+                    pthread_mutex_unlock(&g_lock);
+                }
             }
             wait_socket(-1, 0, fmin(end, fmin(connect_by, now_ms() + 100)));
             continue;
         }
 
         double rx_ms = now_ms();
-        if (g_audio.last_packet_ms < 0 && g_chunks_rx) reconnects++;
-        if (g_audio.last_packet_ms >= 0) {
-            double j = fabs(rx_ms - g_audio.last_packet_ms - 20.0);
+        if (last_rx_ms < 0 && g_chunks_rx) reconnects++;
+        if (last_rx_ms >= 0) {
+            double j = fabs(rx_ms - last_rx_ms - 20.0);
             g_jit_samples[g_jit_write] = j;
             g_jit_write = (g_jit_write + 1) % MAX_JIT_SAMPLES;
             if (g_jit_count < MAX_JIT_SAMPLES) g_jit_count++;
         }
-        pthread_mutex_lock(&g_lock);
-        playback_receive(&g_audio, no_output ? NULL : chunk, rx_ms);
-        /* A reconnect resets playback before the next complete packet.
-         * Retain the last stream's target if shutdown happens in between. */
-        target_ms = g_audio.jitter.target_ms;
-        pthread_mutex_unlock(&g_lock);
+        last_rx_ms = rx_ms;
+        if (unit) {
+            inbox_send(&g_inbox, chunk, rx_ms);
+        } else {
+            pthread_mutex_lock(&g_lock);
+            playback_receive(&g_audio, no_output ? NULL : chunk, rx_ms);
+            target_ms = g_audio.jitter.target_ms;
+            pthread_mutex_unlock(&g_lock);
+        }
 
         int non_silent = 0;
         for (size_t i = 0; i < CHUNK_FRAMES * CHANNELS; i++) {
@@ -314,12 +409,21 @@ int main(int argc, char **argv) {
         g_bytes_rx += sizeof(chunk);
 
         if (rx_ms - last_report_ms >= 1000.0) {
-            double buf_ms;
-            pthread_mutex_lock(&g_lock);
-            buf_ms = (double)g_audio.buffered_frames * 1000.0 / (double)SAMPLE_RATE;
-            uint64_t ur = g_audio.underruns;
-            uint64_t ov = g_audio.overruns;
-            pthread_mutex_unlock(&g_lock);
+            size_t frames;
+            uint64_t ur, ov;
+            if (unit) {
+                frames = g_render_frames;
+                ur = g_render_underruns;
+                ov = g_render_overruns + g_inbox.dropped_frames;
+                target_ms = g_render_target;
+            } else {
+                pthread_mutex_lock(&g_lock);
+                frames = g_audio.buffered_frames;
+                ur = g_audio.underruns;
+                ov = g_audio.overruns;
+                pthread_mutex_unlock(&g_lock);
+            }
+            double buf_ms = (double)frames * 1000.0 / SAMPLE_RATE;
 
             fprintf(stderr,
                     "[idrex_audio] chunks=%llu buf=%.1fms target=%dms ur=%llu ov=%llu ns=%.1f%%\n",
@@ -333,6 +437,13 @@ int main(int argc, char **argv) {
     }
 
     if (fd >= 0) close(fd);
+    if (unit) {
+        g_stop = 1;
+        AudioOutputUnitStop(unit);
+        AudioUnitUninitialize(unit);
+        AudioComponentInstanceDispose(unit);
+        target_ms = g_render_target;
+    }
     if (aq) {
         g_stop = 1;
         AudioQueueStop(aq, true);
@@ -354,7 +465,7 @@ int main(int argc, char **argv) {
             percentile(g_jit_samples, g_jit_count, 0.95),
             percentile(g_jit_samples, g_jit_count, 1.00),
             (unsigned long long)g_audio.underruns,
-            (unsigned long long)g_audio.overruns,
+            (unsigned long long)(g_audio.overruns + g_inbox.dropped_frames),
             g_chunks_rx ? (100.0 * (double)g_non_silent_chunks / (double)g_chunks_rx) : 0.0);
 
     return result;
