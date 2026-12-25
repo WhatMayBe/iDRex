@@ -84,6 +84,8 @@ idrex --audio-open
 
 Both receivers start with a 120 ms target. They increase it on late packets and reduce it as delivery settles, within a 40–160 ms range. For a fixed target, pass `--buffer-ms 70` to the native client or turn off automatic adjustment in the browser. The native client retries interrupted streams. `--exit-on-eof` stops after an established stream ends. `--connect-timeout` bounds the wait for a complete packet at startup and on reconnection.
 
+For lower latency on a Mac, update the client launcher and receiver, then run `rex do idrex_audio low_latency=true`. For a manual connection, use `idrex_audio --low-latency --port 1993`. This sends effects directly to the output AudioUnit while keeping the adaptive network buffer. AudioQueue remains the default and fallback. Browser playback is unchanged.
+
 The mixer streams sound effects only. Audio can lag video on a congested tunnel. Lower `--fps` to limit video traffic if congestion persists. Safari may suspend a background tab on iOS. See [audio transport and buffering](docs/04_audio_streaming_and_sync.md) for protocol details and historical measurements.
 
 ## Development and testing

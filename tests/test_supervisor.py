@@ -41,7 +41,7 @@ if [ "$role" = forward ]; then rm -f forward.close; touch restarted; fi
 
 
 class SupervisorTests(unittest.TestCase):
-    def launch(self, remote="", session="", block="game", *, invalid=False, missing=False):
+    def launch(self, remote="", session="", block="game", *flags, invalid=False, missing=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
@@ -59,7 +59,7 @@ class SupervisorTests(unittest.TestCase):
             program.chmod(0o755)
         self.process = subprocess.Popen(
             ["/bin/sh", "-c", SCRIPT, "_", self.home / "idrex_audio",
-             remote, session, block],
+             remote, session, block, *flags],
             cwd=self.home, env={"PATH": f"{self.home}:/bin:/usr/bin", "HOME": tmp.name,
                                 "TMPDIR": tmp.name})
         self.addCleanup(self.stop)
@@ -77,18 +77,20 @@ class SupervisorTests(unittest.TestCase):
             time.sleep(0.02)
 
     def test_tunnel_restart_and_block_close(self):
-        self.launch("remote", "session", "game")
+        self.launch("remote", "session", "game", "--low-latency")
         for name in ("failed", "receiver.started", "watch.started", "forward.started"):
             self.wait_for(name)
         args = (self.home / "args").read_text().splitlines()
         self.assertNotIn("--exit-on-eof", args)
         self.assertNotIn("--buffer-ms", args)
+        self.assertEqual(args.count("--low-latency"), 1)
         self.assertIn("30001", args)
         self.assertIn("-b\ngame\n", (self.home / "query").read_text())
         self.assertIn("--url-only\n127.0.0.1:20001", (self.home / "ports").read_text())
         (self.home / "forward.close").touch()
         self.wait_for("restarted")
         self.wait_for("args", "30002")
+        self.assertEqual((self.home / "args").read_text().splitlines().count("--low-latency"), 1)
         self.assertTrue((self.home / "receiver.stopped").exists())
         (self.home / "watch.close").touch()
         self.assertEqual(self.process.wait(timeout=3), 0)
@@ -122,6 +124,7 @@ class SupervisorTests(unittest.TestCase):
         self.wait_for("receiver.started")
         self.assertIn("--timeout\n2s\n", (self.home / "query").read_text())
         self.assertIn("--exit-on-eof", (self.home / "args").read_text())
+        self.assertNotIn("--low-latency", (self.home / "args").read_text())
         self.assertIn("20001", (self.home / "args").read_text())
         (self.home / "receiver.close").touch()
         self.assertEqual(self.process.wait(timeout=3), 0)

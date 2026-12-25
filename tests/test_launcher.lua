@@ -10,7 +10,10 @@ local function capture_supervisor(command, options)
   return {}
 end
 rex = {
-  action = function(def) actions[def.name] = def.run end,
+  action = function(def)
+    if def.name == "idrex_audio" then assert(def.args.low_latency == "boolean?") end
+    actions[def.name] = def.run
+  end,
   layout = {
     block = function(spec)
       -- On a Mac, a login can reset HOME and select a different install
@@ -147,12 +150,39 @@ local find_port = assert(load(query, "port_query", "t", {
 assert(find_port() == nil)
 records[#records + 1] = { app = "idrex", state = "working", id = "pcm.34567" }
 assert(find_port() == 34567)
+
+-- Probe only the client receiver, before opening a game with a detached
+-- supervisor whose stderr the player cannot see.
+local receiver = supervisor[5]
+supervisor = nil
+previous = launched
+local function expect_probe_failure(message)
+  local ok, err = pcall(actions.idrex_audio, ctx, {wad = "doom2.wad", low_latency = true})
+  assert(not ok and err:find(message, 1, true) and launched == previous and not supervisor)
+end
+expect_probe_failure("Cannot check idrex_audio")
+local probes, supported = 0, false
+setmetatable(rex.exec, { __call = function(_, argv, opts)
+  assert(argv[1] == receiver and argv[2] == "--low-latency" and argv[3] == "--help")
+  assert(opts.timeout > 0)
+  probes = probes + 1
+  return { ok = supported }
+end })
+expect_probe_failure("Update idrex_audio")
+supported = true
+actions.idrex_audio(ctx, {wad = "doom2.wad", low_latency = true})
+assert(probes == 2 and supervisor[9] == "--low-latency" and supervisor[5] == receiver)
+assert(table.concat(launched.options.command, " ", 8) ==
+       "--audio --audio-pcm-port auto --audio-ws-port 0 --adaptive")
+actions.idrex_audio(ctx, {wad = "doom2.wad", low_latency = false})
+assert(#supervisor == 8 and probes == 2)
 supervisor = nil
 rex.exec.start = nil
 actions.idrex_audio(ctx, {wad = "doom2.wad"})
 assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0 --adaptive")
 rex.exec.start = capture_supervisor
-actions.idrex_audio(ctx, {wad = "doom2.wad", browser = true})
+actions.idrex_audio(ctx, {wad = "doom2.wad", browser = true, low_latency = true})
+assert(probes == 2)
 assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0 --adaptive")
 io.open = original_open
 

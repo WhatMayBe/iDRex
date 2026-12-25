@@ -402,6 +402,7 @@ audio_bin="$1"
 remote_server="$2"
 session_id="$3"
 game_block_id="$4"
+low_latency="$5"
 
 rex_bin="rex"
 if ! command -v rex >/dev/null 2>&1; then
@@ -513,6 +514,7 @@ done
 
 start_receiver() {
   set -- --host 127.0.0.1 --port "$1" --connect-timeout 15
+  if [ "$low_latency" = "--low-latency" ]; then set -- "$@" --low-latency; fi
   if [ -z "$watch_pid" ]; then set -- "$@" --exit-on-eof; fi
   "$audio_bin" "$@" >/dev/null 2>&1 &
   audio_pid=$!
@@ -595,7 +597,21 @@ local function find_local_audio_bin()
   return nil
 end
 
-local function start_native_audio_supervisor(audio_bin, ctx, game_block_id)
+-- Older receivers reject the flag before reaching --help. Check on the
+-- client before opening a window and detaching the supervisor.
+local function check_low_latency(audio_bin)
+  local ok, result, err = pcall(function()
+    return rex.exec({ audio_bin, "--low-latency", "--help" }, { timeout = 3 })
+  end)
+  if not ok or not result or result.timed_out then
+    error("Cannot check idrex_audio on this Mac. " .. (err or "Try without low_latency=true."), 0)
+  end
+  if not result.ok then
+    error("Update idrex_audio on this Mac to use low_latency=true.", 0)
+  end
+end
+
+local function start_native_audio_supervisor(audio_bin, ctx, game_block_id, low_latency)
   if not game_block_id or game_block_id == "" then return false end
   if type(rex.exec) ~= "table" or type(rex.exec.start) ~= "function" then
     return false
@@ -613,6 +629,7 @@ local function start_native_audio_supervisor(audio_bin, ctx, game_block_id)
     (ctx and ctx.server) or "",
     session_id or "",
     game_block_id,
+    low_latency and "--low-latency" or nil,
   }, { detach = true })
   return h ~= nil
 end
@@ -690,6 +707,7 @@ local function run_idrex_play(ctx, args)
     local can_start = type(rex.exec) == "table" and type(rex.exec.start) == "function"
     local audio_bin = can_start and is_local_macos_client(ctx) and find_local_audio_bin() or nil
     if audio_bin then
+      if args.low_latency then check_low_latency(audio_bin) end
       native_audio = audio_bin
       table.insert(extra, "--audio")
       table.insert(extra, "--audio-pcm-port")
@@ -738,7 +756,8 @@ local function run_idrex_play(ctx, args)
     local started = start_native_audio_supervisor(
       native_audio,
       ctx,
-      win.block_ids and win.block_ids[1] or nil
+      win.block_ids and win.block_ids[1] or nil,
+      args.low_latency
     )
     if not started then error("Game opened but the native audio receiver could not start.", 0) end
   end
@@ -781,6 +800,7 @@ rex.action{
     adaptive = "boolean?",
     logs    = "boolean?",
     browser = "boolean?",
+    low_latency = "boolean?",
   },
   run = function(ctx, args)
     local opts = {}
