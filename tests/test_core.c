@@ -339,11 +339,14 @@ static void test_device_playback(void) {
     for (int j = 0; j < 235 * 2; j++) CHECK(out[j] == 0);
     CHECK(out[470] != 0 && p.underruns == 0);
 
-    /* Seven packets span 120 ms. A pull at 130 ms has 220.5 more
-     * frames of lead, so playback can start inside this 256-frame slice. */
+    /* Leave one packet in hand for startup jitter. The pull at 150 ms
+     * can begin partway through the 256-frame slice. */
     playback_reset(&p, 0);
     for (int i = 0; i < 7; i++) playback_receive(&p, pcm, i * 20);
     playback_render_frames(&p, out, 256, 130);
+    CHECK(!p.playing && out[511] == 0);
+    playback_receive(&p, pcm, 140);
+    playback_render_frames(&p, out, 256, 150);
     CHECK(p.playing && out[34 * 2] == 0 && out[35 * 2] == 1234 && out[511] == -8000);
 
     /* Wrapping the counters must neither reorder packets nor overwrite
@@ -408,7 +411,15 @@ static void replay_audio(const double *times, int phase, int stress, int device_
         if (device_frames) inbox_send(&inbox, chunk, arrival);
         else playback_receive(&p, chunk, arrival);
         CHECK(p.jitter.target_ms >= 40 && p.jitter.target_ms <= 160);
-        CHECK(p.buffered_frames <= 11 * REX_AUDIO_CHUNK_FRAMES);
+        /* Packet-aligned playback has a 220 ms limit. A device reading
+         * partial packets has one extra slot for a simultaneous burst. */
+        size_t limit = 11 * REX_AUDIO_CHUNK_FRAMES;
+        if (device_frames) {
+            limit += REX_AUDIO_CHUNK_FRAMES;
+            if (frames > REX_AUDIO_CHUNK_FRAMES)
+                limit += (frames - 1) / REX_AUDIO_CHUNK_FRAMES * REX_AUDIO_CHUNK_FRAMES;
+        }
+        CHECK(p.buffered_frames <= limit);
         if (i == CAPTURE_CHUNKS - 1) {
             underruns = p.underruns;
             drops = p.overruns;
@@ -477,6 +488,27 @@ static void test_captured_audio(void) {
     replay_audio(times[0], 0, 0, 256);
 }
 
+/* A 500 ppm fast device can drain the last few frames before a late
+ * packet catches up. Include the packet burst and connection phase. */
+static void replay_fast_device(const double *times, int count, int phase) {
+    audio_inbox_t inbox = {0};
+    audio_playback_t p = {0};
+    playback_reset(&p, 0);
+    int16_t pcm[REX_AUDIO_CHUNK_FRAMES * 2], out[235 * 2];
+    for (size_t i = 0; i < sizeof(pcm)/sizeof(pcm[0]); i++) pcm[i] = 8000;
+    double period = 235000.0 / REX_AUDIO_RATE;
+    double next = times[0] + phase * period / 20;
+    for (int i = 0; i < count; i++) {
+        while (next < times[i]) {
+            inbox_drain(&inbox, &p);
+            playback_render_frames(&p, out, 235, next);
+            next += period * 0.9995;
+        }
+        inbox_send(&inbox, pcm, times[i]);
+    }
+    CHECK(p.playing && p.underruns == 0 && p.overruns == 0 && inbox.dropped_frames == 0);
+}
+
 /* A real 156 ms gap arrives before the rate controller has had time to
  * build a reserve. Sweep the device phase, including pulls that straddle
  * the end of the gap by less than one frame. */
@@ -496,6 +528,20 @@ static void test_device_startup(void) {
         }
     }
     fclose(file);
+    /* Joining on packet 3 exhausted the reserve. Joining on packet 6
+     * discarded frames when the queued packets arrived together. */
+    replay_fast_device(times + 3, 157, 0);
+    replay_fast_device(times + 6, 154, 0);
+    /* A separate capture with two stalls in the same second. */
+    const double gaps[] = {
+        0.000, 11.244, 39.711, 57.786, 75.973, 93.112, 112.317,
+        138.121, 154.168, 189.941, 191.317, 224.164, 236.692, 260.392,
+        277.609, 375.631, 375.631, 387.842, 387.842, 387.842, 398.125,
+        412.267, 439.399, 452.864, 471.392, 503.324, 516.599, 542.651,
+        547.588, 569.996, 596.064, 610.453, 636.690, 657.384, 667.190,
+        721.430, 756.298, 772.500, 909.165, 909.165, 909.165, 909.225,
+    };
+    replay_fast_device(gaps, sizeof(gaps)/sizeof(gaps[0]), 8);
     int16_t pcm[REX_AUDIO_CHUNK_FRAMES * 2], out[2048 * 2];
     for (size_t i = 0; i < sizeof(pcm)/sizeof(pcm[0]); i++) pcm[i] = 8000;
     int sizes[] = {235, 256, 512, 940, 1024, 2048};

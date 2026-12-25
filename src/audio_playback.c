@@ -57,6 +57,10 @@ void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms) {
         if (limit < 2 * block) limit = 2 * block;
     }
     limit += 3 * REX_AUDIO_CHUNK_FRAMES;
+    /* A partial packet can remain in the ring as a full burst arrives.
+     * Keep room for it without raising the steady-state target. */
+    if (!p->fixed_ms && p->device_frames != REX_AUDIO_CHUNK_FRAMES)
+        limit += REX_AUDIO_CHUNK_FRAMES;
     /* Leave room for the next write. */
     if (limit > CAPACITY - REX_AUDIO_CHUNK_FRAMES) limit = CAPACITY - REX_AUDIO_CHUNK_FRAMES;
     if (p->buffered_frames > limit) {
@@ -77,6 +81,9 @@ static size_t startup_padding(const audio_playback_t *p, size_t target, double n
     size_t lead = frames > packet ? refill_frames(frames) : frames;
     double elapsed = (now_ms - p->last_packet_ms) * REX_AUDIO_RATE / 1000;
     double span = p->buffered_frames - packet + elapsed;
+    /* Small pulls would otherwise start before we have seen a full
+     * interval of jitter. A raised target already includes this margin. */
+    if (frames < packet && p->jitter.target_ms == JITTER_START_MS) lead += packet;
     double wait = target + lead - span;
     if (wait <= 0) return 0;
     return wait >= frames ? frames : (size_t)wait;
@@ -127,7 +134,13 @@ void playback_render_frames(audio_playback_t *p, int16_t *dst, size_t frames, do
      * the slice we are about to submit leaves the next callback short. */
     size_t queued = p->buffered_frames;
     if (!p->fixed_ms) queued -= frames;
-    double step = playback_step(queued * 1000.0 / REX_AUDIO_RATE, target * 1000.0 / REX_AUDIO_RATE);
+    double buffered_ms = queued * 1000.0 / REX_AUDIO_RATE;
+    double target_ms = target * 1000.0 / REX_AUDIO_RATE;
+    /* Recover a small deficit faster when a device drains partial packets.
+     * Keep the same 0.5% speed limit and normal rate above the target. */
+    if (!p->fixed_ms && p->device_frames != REX_AUDIO_CHUNK_FRAMES && queued < target)
+        buffered_ms -= (target_ms - buffered_ms) * 0.5;
+    double step = playback_step(buffered_ms, target_ms);
     for (size_t i = 0; i < frames; i++) {
         size_t next = p->buffered_frames > 1 ? (p->read_idx + 1) % CAPACITY : p->read_idx;
         for (size_t ch = 0; ch < REX_AUDIO_CHANNELS; ch++) {

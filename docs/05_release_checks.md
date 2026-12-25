@@ -45,7 +45,7 @@ node tests/test_player.js
 
 The stress capture includes a 348 ms gap, longer than the queue. The tests bound the interruptions and discarded audio, then require a return to a 40 ms target without further losses during 40 seconds of steady delivery.
 
-The [startup capture](../tests/fixtures/pcm-startup.csv) contains the first 160 packet times from a separate two-Mac run. A 156 ms gap near the third second exposed early playback on some devices. Native tests replay it at 20 initial offsets for each of six callback sizes from 235 through 2,048 frames. They check for unexpected silence, underruns, and discarded samples.
+The [startup capture](../tests/fixtures/pcm-startup.csv) contains the first 160 packet times from a separate two-Mac run. A 156 ms gap near the third second exposed early playback on some devices. Native tests replay it at 20 initial offsets for each of six callback sizes from 235 through 2,048 frames. They check for unexpected silence, underruns, and discarded samples. Additional replays start partway through the capture or span consecutive stalls with the device clock running 500 ppm fast.
 
 ## Concurrent native audio
 

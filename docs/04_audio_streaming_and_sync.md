@@ -48,7 +48,7 @@ The buffer target describes only the receiving queue. Mixing, tunnel traffic, an
 
 `idrex_audio --low-latency` lets the default output AudioUnit request samples directly, bypassing the three queued output buffers. The [packet inbox](../src/audio_inbox.h) passes original arrival times and PCM to the device callback without taking a lock. Reconnecting invalidates pending packets. If AudioUnit setup fails, the receiver reports the failure and starts AudioQueue.
 
-When a device requests a different number of frames than a network packet, the first callback can start partway through its output block to keep a full block in reserve. Large blocks get extra room for packets that arrive between callbacks. In manual mode the effective minimum for these devices is one output block plus one packet. Leave automatic adjustment on when testing latency over a tunnel.
+When the device block size differs from a network packet, the receiver can begin playback partway through a block. Smaller blocks allow one extra packet at startup unless jitter has already raised the target. Automatic mode leaves room for a partial packet during bursts (240 ms total for small blocks) and corrects a deficit faster within the same 0.5% limit. Large blocks get extra space for packets that arrive between callbacks. In manual mode the effective minimum for these devices is one output block plus one packet. Leave automatic adjustment on when testing latency over a tunnel.
 
 ## Recovery and lifetime
 
