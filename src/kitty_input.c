@@ -11,7 +11,7 @@
 #define KEY_QUEUE_SIZE 128
 #define READ_BUF_SIZE 2048
 #define MAX_HELD_KEYS 32
-#define MAX_LEGACY_ACTIVE 16
+#define MAX_LEGACY_ACTIVE MAX_HELD_KEYS
 #define LEGACY_AUTO_RELEASE_MS 120
 #define ESCAPE_WAIT_MS 35
 #define KEY_KITTY (1U << 24)
@@ -19,8 +19,10 @@
 #define KEY_PLAIN (3U << 24)
 #define KEY_SS3   (4U << 24)
 
+enum key_action { KEY_RELEASE, KEY_PRESS, LEGACY_REPEAT };
+
 typedef struct {
-    int pressed;
+    enum key_action action;
     unsigned char key;
     uint32_t phys_id;
     uint32_t raw;
@@ -151,7 +153,7 @@ static int translate_edge(const key_event_t *e, unsigned char *key) {
         if (!k->active) {
             if (!slot) slot = k;
         } else if (k->phys_id == e->phys_id) {
-            if (e->pressed) return 0;
+            if (e->action) return 0;
             k->active = 0;
             /* Always release the binding from the press, even across menus. */
             *key = k->doom_key;
@@ -159,7 +161,7 @@ static int translate_edge(const key_event_t *e, unsigned char *key) {
         }
     }
 
-    if (!e->pressed || !slot) return 0;
+    if (!e->action || !slot) return 0;
     *slot = (held_key_t){e->phys_id, dk, 1};
     *key = dk;
     return g_doom_refcount[dk]++ == 0;
@@ -172,9 +174,8 @@ static void record_legacy_key(uint32_t id, unsigned char dk, uint32_t raw) {
         legacy_key_t *k = &g_legacy_active[i];
         if (k->active && k->phys_id == id) {
             k->last_seen_ms = now;
-            if (g_text_mode && (id & 0xff000000U) == KEY_PLAIN) {
-                queue_key(0, id, dk, raw, "legacy");
-                queue_key(1, id, dk, raw, "legacy");
+            if ((id & 0xff000000U) == KEY_PLAIN) {
+                queue_key(LEGACY_REPEAT, id, dk, raw, "legacy");
             }
             return;
         }
@@ -372,8 +373,8 @@ void kitty_input_poll(void) {
     }
 
     size_t i = 0;
-    /* Reserve enough space for auto-releases and a repeated text key. */
-    while (i < g_read_len && queue_space() >= MAX_LEGACY_ACTIVE + 2) {
+    /* Reserve space for all pending auto-releases. */
+    while (i < g_read_len && queue_space() >= MAX_LEGACY_ACTIVE + 1) {
         unsigned char ch = (unsigned char)g_read_buf[i];
 
         if (ch == 0x1b) {
@@ -480,7 +481,7 @@ void kitty_input_poll(void) {
     }
 
     /* An unterminated terminal reply must not permanently fill the buffer. */
-    if (g_read_len == sizeof(g_read_buf) && queue_space() >= MAX_LEGACY_ACTIVE + 2) {
+    if (g_read_len == sizeof(g_read_buf) && queue_space() >= MAX_LEGACY_ACTIVE + 1) {
         g_read_len = 0;
     }
     expire_legacy_keys();
@@ -489,10 +490,18 @@ void kitty_input_poll(void) {
 int kitty_input_pop(int *pressed, unsigned char *doom_key) {
     while (g_read_idx != g_write_idx) {
         key_event_t e = g_queue[g_read_idx];
-        g_read_idx = (g_read_idx + 1U) % KEY_QUEUE_SIZE;
+        /* A single read can cross into the save editor. Resolve repeated
+         * ASCII bytes here, when we know whether they mean typing or a hold. */
+        if (e.action == LEGACY_REPEAT && g_text_mode) {
+            g_queue[g_read_idx].action = KEY_PRESS;
+            e.action = KEY_RELEASE;
+        } else {
+            g_read_idx = (g_read_idx + 1U) % KEY_QUEUE_SIZE;
+            if (e.action == LEGACY_REPEAT) continue;
+        }
         if (!translate_edge(&e, doom_key)) continue;
-        *pressed = e.pressed;
-        if (g_debug_cb) g_debug_cb(e.pressed, *doom_key, e.raw, e.source);
+        *pressed = e.action;
+        if (g_debug_cb) g_debug_cb(e.action, *doom_key, e.raw, e.source);
         return 1;
     }
     return 0;

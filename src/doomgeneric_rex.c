@@ -1,10 +1,12 @@
 #include "doomgeneric.h"
+#include "doomkeys.h"
 #include "doomstat.h"
 #include "frame_pacer.h"
 #include "i_system.h"
 #include "i_sound.h"
 #include "kitty_gfx.h"
 #include "kitty_input.h"
+#include "m_controls.h"
 #include "rex_audio_srv.h"
 #include "rex_sound.h"
 #include "rex_status.h"
@@ -284,12 +286,29 @@ uint32_t DG_GetTicksMs(void) {
 }
 
 int DG_GetKey(int *pressed, unsigned char *key) {
-    /* Doom changes these while consuming events. Map queued keys at delivery. */
     extern int saveStringEnter;
     extern boolean chat_on;
+    static int end_batch;
+
+    /* I_GetEvent queues presses until a release. Give Doom a chance to
+     * change text mode before translating a key overlapping Enter or chat. */
+    if (end_batch) {
+        end_batch = 0;
+        return 0;
+    }
     kitty_input_set_text_mode(saveStringEnter || chat_on);
     kitty_input_poll();
-    return kitty_input_pop(pressed, key);
+    if (!kitty_input_pop(pressed, key)) return 0;
+    if (*pressed) {
+        end_batch = *key == KEY_ENTER || *key == KEY_ESCAPE || *key == key_menu_forward;
+        if (netgame && !chat_on) {
+            if (*key == key_multi_msg) end_batch = 1;
+            for (int i = 0; i < MAXPLAYERS; ++i) {
+                if (*key == key_multi_msgplayer[i]) end_batch = 1;
+            }
+        }
+    }
+    return 1;
 }
 
 void DG_SetWindowTitle(const char *title) {

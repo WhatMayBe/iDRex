@@ -182,7 +182,7 @@ class SaveTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
 
-    def save(self, name, game=1, extra=()):
+    def save(self, name='', game=1, extra=(), *, sequence=None):
         args = [GAME, "-iwad", WADS / f"freedoom{game}.wad", "-nosound", "-nogui",
                 "-nomonsters", "-warp", "1"]
         if game == 1:
@@ -192,13 +192,17 @@ class SaveTests(unittest.TestCase):
             t.pump(0.85)
             t.send(b"\033[12;1:1~\033[12;1:3~")  # F2
             t.pump(0.18)
-            t.send(key("\r"))
-            t.pump(0.18)
-            for c in name:
-                t.send(key(c))
-                t.pump(0.065)
-            t.send(key("\r"))
-            t.pump(0.45)
+            if sequence is not None:
+                t.send(sequence)
+                t.pump(0.85)
+            else:
+                t.send(key("\r"))
+                t.pump(0.18)
+                for c in name:
+                    t.send(key(c))
+                    t.pump(0.065)
+                t.send(key("\r"))
+                t.pump(0.45)
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
             self.assertIn(LEAVE, t.output)
@@ -226,6 +230,15 @@ class SaveTests(unittest.TestCase):
     def test_save_names_preserve_action_keys_and_spaces(self):
         self.save("save 1")
         self.assertEqual(self.titles(), [b"SAVE 1"])
+
+    def test_first_letter_overlaps_enter(self):
+        sequence = b"\033[13;1:1u" + key("s") + b"\033[13;1:3u"
+        self.save(sequence=sequence + b"".join(key(c) for c in "afe fee\r"))
+        self.assertEqual(self.titles(), [b"SAFE FEE"])
+
+    def test_plain_text_and_enter_in_one_read(self):
+        self.save(sequence=b"\rsafe fee\r")
+        self.assertEqual(self.titles(), [b"SAFE FEE"])
 
     def test_same_slot_different_games(self):
         self.save("1", 1)

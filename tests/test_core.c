@@ -123,8 +123,9 @@ static void test_text(void) {
     CHECK(event(0, 'a'));
     CHECK(empty());
 
-    kitty_input_set_text_mode(1);
+    /* A burst can already be queued when the editor becomes active. */
     feed("ee ");
+    kitty_input_set_text_mode(1);
     CHECK(event(1, 'e'));
     CHECK(event(0, 'e'));
     CHECK(event(1, 'e'));
@@ -133,6 +134,15 @@ static void test_text(void) {
     feed("");
     CHECK(event(0, 'e'));
     CHECK(event(0, ' '));
+    CHECK(empty());
+
+    kitty_input_set_text_mode(0);
+    feed("www");
+    CHECK(event(1, KEY_UPARROW));
+    CHECK(empty());
+    now += 150;
+    feed("");
+    CHECK(event(0, KEY_UPARROW));
     CHECK(empty());
 }
 
