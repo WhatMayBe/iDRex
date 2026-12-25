@@ -1,6 +1,8 @@
-"""Launch real bundled IWADs on disposable terminals with sound disabled."""
+"""Exercise bundled games and real saves on disposable terminals with sound disabled."""
 import os
 from pathlib import Path
+import re
+import struct
 import tempfile
 import unittest
 
@@ -34,16 +36,36 @@ class BundledGameTests(unittest.TestCase):
     def warp(level):
         return (int(level[1]), int(level[3])) if level.startswith("E") else (int(level[-2:]),)
 
-    def check_game(self, wad, title, *levels):
+    @staticmethod
+    def all_maps(wad):
+        # Read just the lump directory of the verified bundle.
+        with (WADS / wad).open("rb") as data:
+            _, count, offset = struct.unpack("<4sII", data.read(12))
+            data.seek(offset)
+            names = (name.rstrip(b"\0") for _, _, name in
+                     struct.iter_unpack("<II8s", data.read(count * 16)))
+            return [name.decode("ascii") for name in names if re.fullmatch(rb"MAP\d\d|E\dM\d", name)]
+
+    def check_game(self, wad, title, *levels, large=()):
         self.require_game(wad)
         with self.subTest(game=wad, screen="title"):
             self.check_launch(wad, title + "\a")
         for level in levels:
             with self.subTest(game=wad, level=level):
                 self.check_launch(wad, f"{level} · 100 HP", "-warp", *self.warp(level))
+        targets = (levels[0], *large)
+        if os.environ.get("IDREX_ALL_MAPS") == "1":
+            maps = self.all_maps(wad)
+            self.assertTrue(set(targets).issubset(maps), f"Missing regression maps in {wad}")
+            targets = maps
+            print(f"\nChecking {len(maps)} maps in {wad}", flush=True)
+        for level in targets:
+            with self.subTest(game=wad, level=level, action="save and reload"):
+                size = self.save_and_reload(wad, level)
+                if level in large:
+                    self.assertGreater(size, 176 * 1024)
 
     def save_and_reload(self, wad, level):
-        self.require_game(wad)
         args = [GAME, "-iwad", WADS / wad, "-nosound", "-nogui"]
         title = f"\033]2;iDRex · {level} · ".encode()
         with tempfile.TemporaryDirectory() as folder:
@@ -71,20 +93,16 @@ class BundledGameTests(unittest.TestCase):
                 self.assertIn(LEAVE, game.output)
             return slot.stat().st_size
 
-    def test_large_freedoom_saves(self):
-        # Both maps exceed the 176 KiB vanilla cap at the start of play.
-        for wad, level in (("freedoom1.wad", "E4M7"), ("freedoom2.wad", "MAP28")):
-            with self.subTest(game=wad, level=level):
-                self.assertGreater(self.save_and_reload(wad, level), 176 * 1024)
-
     def test_doom_shareware(self):
         self.check_game("doom1.wad", "DOOM Shareware", "E1M1")
 
     def test_freedoom_phase_1(self):
-        self.check_game("freedoom1.wad", "Freedoom: Phase 1", "E1M1")
+        self.check_game("freedoom1.wad", "Freedoom: Phase 1", "E1M1",
+                        large=("E1M7", "E2M9", "E3M3", "E3M9", "E4M2", "E4M7", "E4M9"))
 
     def test_freedoom_phase_2(self):
-        self.check_game("freedoom2.wad", "Freedoom: Phase 2", "MAP01")
+        self.check_game("freedoom2.wad", "Freedoom: Phase 2", "MAP01",
+                        large=("MAP11", "MAP12", "MAP15", "MAP28"))
 
     def test_freedm(self):
         self.check_game("freedm.wad", "FreeDM", "MAP01")

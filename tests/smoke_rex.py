@@ -61,6 +61,13 @@ def smoke(server, version):
     def keys(block, *names):
         rex("send-key", "-s", session, "-b", block, *names)
 
+    def focus(block):
+        rex("focus", "-s", session, block)
+        view = json.loads(rex("session", "inspect", session, "--json"))
+        active = next(w for w in view["windows"] if w["window_id"] == view["active_window_id"])
+        if active["focused_block_id"] != block:
+            raise RuntimeError("Rex did not focus the requested pane")
+
     try:
         control, = blocks()
         directory = wait_for("a private save directory", lambda: re.search(
@@ -93,6 +100,8 @@ def smoke(server, version):
             time.sleep(0.2)
         wait_for("live gameplay", lambda: "E1M1 · 100 HP" in title())
         time.sleep(1.2)
+        focus(log)
+        focus(game)
         for _ in range(3):
             keys(game, "f")
             time.sleep(0.55)
@@ -108,7 +117,15 @@ def smoke(server, version):
             raise RuntimeError(f"Expected pistol with 47 bullets, got {(weapon, bullets)}")
         if "cap=24" not in screen(log).replace("\n", ""):
             raise RuntimeError("Missing adaptive video telemetry")
-        print("E1M1 saved with 47 bullets after three taps at a 24 fps cap", flush=True)
+        print("Switched focus and saved E1M1 with 47 bullets at a 24 fps cap", flush=True)
+        # A menu dismissal alone must not count as a successful reload.
+        keys(game, *"idclev12")
+        wait_for("a different level", lambda: "E1M2 · 100 HP" in title())
+        keys(game, "f3")
+        wait_for("the load menu", lambda: "E1M2 · Menu" in title())
+        keys(game, "enter")
+        wait_for("the saved level", lambda: re.search(r"E1M1 · \d+ HP", title()))
+        print("Changed levels and restored E1M1 through the load menu", flush=True)
         keys(game, "ctrl+q")
         wait_for("both gameplay panes to close", lambda: blocks() == [control])
         keys(control, "enter")

@@ -186,7 +186,7 @@ $(OBJDIR)/src $(OBJDIR)/doom:
 clean:
 	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
 
-.PHONY: test test-bundled release-check
+.PHONY: test test-bundled test-maps release-check
 $(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o \
                      $(OBJDIR)/src/video_rate.o src/frame_pacer.h src/audio_jitter.h src/video_rate.h
 	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
@@ -206,6 +206,9 @@ test: all $(OBJDIR)/test_core $(OBJDIR)/test_audio_server
 BUNDLE_ENV = IDREX_REQUIRE_BUNDLED=1 IDREX_TEST_WADS="$(CURDIR)/wads"
 test-bundled: idrex bundled-wads
 	$(BUNDLE_ENV) python3 -B -m unittest discover -s tests -p test_bundled.py -v
+
+test-maps: export IDREX_ALL_MAPS = 1
+test-maps: test-bundled
 
 release-check: bundled-wads
 	@node --version
