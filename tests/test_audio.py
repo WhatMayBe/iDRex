@@ -1,4 +1,4 @@
-"""Send silence over local sockets. Only the opt-in CoreAudio test opens a device."""
+"""Send silence over local sockets. Only the opt-in CoreAudio tests open a device."""
 from http.client import HTTPConnection, parse_headers
 import os
 from pathlib import Path
@@ -17,22 +17,33 @@ CHUNK = bytes(441 * 2 * 2)
 @unittest.skipUnless(RECEIVER.is_file(), "native receiver requires macOS")
 class ReceiverTests(unittest.TestCase):
     def setUp(self):
-        self.server = socket.socket()
-        self.addCleanup(self.server.close)
-        self.server.bind(("127.0.0.1", 0))
-        self.server.listen()
-        self.server.settimeout(3)
+        self.server = self.listen()
 
-    def connect(self, *flags, output=False):
-        args = [RECEIVER, "--port", str(self.server.getsockname()[1]), *flags]
+    def listen(self):
+        server = socket.socket()
+        self.addCleanup(server.close)
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(3)
+        return server
+
+    def start_receiver(self, server, *flags, output=False):
+        args = [RECEIVER, "--port", str(server.getsockname()[1]), *flags]
         if not output:
             args.append("--no-output")
         proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.cleanup_process, proc)
-        conn, _ = self.server.accept()
+        return proc
+
+    def accept(self, server):
+        conn, _ = server.accept()
         self.addCleanup(conn.close)
-        return proc, conn
+        return conn
+
+    def connect(self, *flags, output=False):
+        proc = self.start_receiver(self.server, *flags, output=output)
+        return proc, self.accept(self.server)
 
     @staticmethod
     def cleanup_process(proc):
@@ -104,20 +115,33 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
 
     @unittest.skipUnless(os.environ.get("IDREX_TEST_COREAUDIO") == "1", "requires a Mac output device")
+    def test_coreaudio_ready_before_first_packet(self):
+        # A partial packet must neither trigger device startup nor count as audio.
+        proc, conn = self.connect("--connect-timeout", "0.35", output=True)
+        conn.sendall(CHUNK[:7])
+        _, out = proc.communicate(timeout=3)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("CoreAudio ready", out)
+        self.assertIn("timed out waiting for a complete audio packet", out)
+        self.assertIn("chunks=0", out)
+        self.assertIn("underruns=0 overruns=0", out)
+
+    @unittest.skipUnless(os.environ.get("IDREX_TEST_COREAUDIO") == "1", "requires a Mac output device")
     def test_simultaneous_coreaudio_start_and_stop(self):
-        # Start both queues together and close one while the other is playing.
-        # Delayed setup after the first packet used to overflow the startup
-        # buffer. Callbacks during AudioQueueStop also counted false underruns.
-        streams = [(self.connect("--exit-on-eof", output=True), count) for count in (70, 110)]
+        # Launch both before accepting either connection so that device startup
+        # overlaps. Each listener identifies its receiver regardless of order.
+        receivers = [(self.start_receiver(server, "--exit-on-eof", output=True), server, count)
+                     for server, count in ((self.server, 70), (self.listen(), 110))]
+        streams = [(proc, self.accept(server), count) for proc, server, count in receivers]
         start = time.monotonic()
         for i in range(110):
-            for (_, conn), count in streams:
+            for _, conn, count in streams:
                 if i < count:
                     conn.sendall(CHUNK)
                     if i + 1 == count:
                         conn.shutdown(socket.SHUT_WR)
             time.sleep(max(0, start + (i + 1) * 0.02 - time.monotonic()))
-        for (proc, _), count in streams:
+        for proc, _, count in streams:
             with self.subTest(chunks=count):
                 _, out = proc.communicate(timeout=3)
                 self.assertEqual(proc.returncode, 0, out)

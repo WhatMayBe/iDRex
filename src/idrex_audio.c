@@ -227,7 +227,8 @@ static void print_usage(const char *prog) {
     );
 }
 
-static AudioQueueRef prepare_coreaudio(void) {
+static AudioQueueRef start_coreaudio(void) {
+    double begin_ms = now_ms();
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.mSampleRate = SAMPLE_RATE;
@@ -251,9 +252,12 @@ static AudioQueueRef prepare_coreaudio(void) {
         st = AudioQueueEnqueueBuffer(aq, abuf, 0, NULL);
         if (st != noErr) goto fail;
     }
+    st = AudioQueueStart(aq, NULL);
+    if (st != noErr) goto fail;
+    fprintf(stderr, "[idrex_audio] CoreAudio ready in %.1fms\n", now_ms() - begin_ms);
     return aq;
 fail:
-    fprintf(stderr, "idrex_audio: cannot prepare CoreAudio output (%d)\n", (int)st);
+    fprintf(stderr, "idrex_audio: cannot start CoreAudio output (%d)\n", (int)st);
     if (aq) AudioQueueDispose(aq, true);
     return NULL;
 }
@@ -310,10 +314,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[idrex_audio] target=%s:%d buffer=%dms adaptive=%d output=%s exit_on_eof=%d\n",
             host, port, jitter.target_ms, !buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
 
-    /* Allocate the device queue before the server starts sending. Preparing
-     * it on the first packet can take longer than the entire jitter buffer.
-     * Wait for real data before starting playback. */
-    AudioQueueRef aq = no_output ? NULL : prepare_coreaudio();
+    /* AudioQueueStart itself can block longer than the jitter buffer. Finish
+     * it before connecting. The callback plays silence until the ring fills. */
+    AudioQueueRef aq = no_output ? NULL : start_coreaudio();
     if (!no_output && !aq) return 1;
 
     double start_ms = now_ms();
@@ -379,14 +382,6 @@ int main(int argc, char **argv) {
             }
         }
         last_pkt_ms = rx_ms;
-        if (aq && !g_chunks_rx) {
-            OSStatus st = AudioQueueStart(aq, NULL);
-            if (st != noErr) {
-                fprintf(stderr, "idrex_audio: cannot start CoreAudio output (%d)\n", (int)st);
-                result = 1;
-                break;
-            }
-        }
 
         const int16_t *pcm = chunk;
         int non_silent = 0;
