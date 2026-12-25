@@ -295,6 +295,19 @@ class RuntimeTests(unittest.TestCase):
                 self.assertNotIn(b",o=z", t.output)
                 self.assertEqual(b"\x1b_Ga=T" in t.output, mode == "--no-zlib")
 
+    def test_focus_reporting_and_cleanup(self):
+        with Terminal(self.home, [BENCH]) as t:
+            t.wait(lambda: ENTER in t.output)
+            t.send(b"\033[119;1:1u\033[102;1:1u")
+            t.wait(lambda: t.log.read_bytes().count(b"[key] DOWN") == 2)
+            t.send(b"\033[O\033[I")
+            t.pump(.2)
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+            self.assertEqual(t.log.read_bytes().count(b"[key] UP"), 2)
+            self.assertIn(b"\x1b[?1004h", t.output)
+            self.assertIn(b"\x1b[?1004l", t.output)
+
     def test_short_session(self):
         with Terminal(self.home, [BENCH, "--duration", "0.20"]) as t:
             self.assertEqual(t.finish(), 0)
@@ -518,21 +531,59 @@ class SaveTests(unittest.TestCase):
             self.assertFalse(b"\x1b]7501;" in t.output)
             self.assertFalse(b"\x1b]2;" in t.output)
 
+    def player_snapshot(self, t):
+        """Read the selected weapon and bullet count from a real slot."""
+        t.send(b"\033[12;1:1~\033[12;1:3~")  # F2
+        t.pump(.2)
+        t.send(b"\rs\r")
+        t.pump(.6)
+        data = next(self.home.rglob("doomsav0.dsg")).read_bytes()
+        # The vanilla player record has ready/pending weapon, 9 ownership
+        # flags, ammo[4], then maxammo[4]. All are little-endian words.
+        ammo = data.index(struct.pack("<4I", 200, 50, 300, 50)) - 4 * 4
+        weapon = ammo - (2 + 9) * 4
+        return struct.unpack_from("<I", data, weapon)[0], struct.unpack_from("<I", data, ammo)[0]
+
+    def test_quick_weapon_and_fire_taps_survive_one_read(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters",
+                "-warp", 1, 1, "--fps", 10]
+        with Terminal(self.home, args) as t:
+            t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
+            t.pump(1.6)
+            # Each complete press and release arrives together.
+            for char, weapon in (("1", 0), ("2", 1)):
+                t.send(key(char))
+                t.pump(.85)
+                with self.subTest(weapon=char):
+                    self.assertEqual(self.player_snapshot(t), (weapon, 50))
+            for tap, bullets in ((key("f"), 47), (b"\033[57442;5:1u\033[57442;1:3u", 44)):
+                for _ in range(3):
+                    t.send(tap)
+                    t.pump(.60)
+                with self.subTest(fire=tap):
+                    self.assertEqual(self.player_snapshot(t), (1, bullets))
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+
+    def test_losing_focus_stops_automatic_fire(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters", "-warp", 1, 1]
+        with Terminal(self.home, args) as t:
+            t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
+            t.pump(1.6)
+            t.send(b"\033[102;1:1u")
+            t.pump(.12)
+            t.send(b"\033[O")
+            t.pump(1.3)
+            t.send(b"\033[I\033[102;1:3u")
+            self.assertEqual(self.player_snapshot(t), (1, 49))
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+
     def test_automap_follow_does_not_fire(self):
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters", "-warp", 1, 1]
         with Terminal(self.home, args) as t:
             t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
             t.pump(1.6)
-
-            def bullets():
-                t.send(b"\033[12;1:1~\033[12;1:3~")  # F2
-                t.pump(0.2)
-                t.send(b"\rs\r")
-                t.pump(0.6)
-                data = next(self.home.rglob("doomsav0.dsg")).read_bytes()
-                # In the vanilla player record ammo[4] precedes maxammo[4].
-                start = data.index(struct.pack("<4I", 200, 50, 300, 50)) - 16
-                return struct.unpack_from("<I", data, start)[0]
 
             # F is pressed before Tab is released, in a single PTY write.
             t.send(b"\033[9;1:1u\033[102;1:1u\033[9;1:3u")
@@ -541,12 +592,12 @@ class SaveTests(unittest.TestCase):
             t.pump(0.35)
             t.send(key("\t"))
             t.pump(0.2)
-            self.assertEqual(bullets(), 50)
+            self.assertEqual(self.player_snapshot(t)[1], 50)
             t.send(b"\033[102;1:1u")
             t.pump(0.4)
             t.send(b"\033[102;1:3u")
             t.pump(0.4)
-            self.assertLess(bullets(), 50)
+            self.assertLess(self.player_snapshot(t)[1], 50)
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
 

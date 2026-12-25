@@ -312,6 +312,15 @@ int DG_GetKey(int *pressed, unsigned char *key) {
         end_batch = *key == KEY_ENTER || *key == KEY_ESCAPE || *key == key_menu_forward ||
                     *key == key_map_toggle || *key == key_menu_quit || *key == key_menu_qsave ||
                     *key == key_menu_qload || *key == key_menu_endgame || messageToPrint;
+        /* Doom samples these buttons once per tick. If a fast tap arrives
+         * in one read, let the engine see the press before its release. */
+        if (gamestate == GS_LEVEL && !menuactive && context != KITTY_TEXT &&
+            (*key == key_fire || *key == key_use ||
+             *key == key_weapon1 || *key == key_weapon2 || *key == key_weapon3 ||
+             *key == key_weapon4 || *key == key_weapon5 || *key == key_weapon6 ||
+             *key == key_weapon7 || *key == key_weapon8)) {
+            end_batch = 1;
+        }
         if (netgame && !chat_on) {
             if (*key == key_multi_msg) end_batch = 1;
             for (int i = 0; i < MAXPLAYERS; ++i) {

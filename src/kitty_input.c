@@ -19,7 +19,7 @@
 #define KEY_PLAIN (3U << 24)
 #define KEY_SS3   (4U << 24)
 
-enum key_action { KEY_RELEASE, KEY_PRESS, LEGACY_REPEAT };
+enum key_action { KEY_RELEASE, KEY_PRESS, LEGACY_REPEAT, FOCUS_LOST };
 
 typedef struct {
     enum key_action action;
@@ -76,10 +76,10 @@ static unsigned queue_space(void) {
 
 /* Keep physical edges until the engine asks for the next key. A single PTY
  * read can contain both the Enter that starts a save name and the name. */
-static void queue_key(int pressed, uint32_t id, unsigned char key, uint32_t raw,
+static void queue_key(enum key_action action, uint32_t id, unsigned char key, uint32_t raw,
                       const char *source) {
-    if (!key || !queue_space()) return;
-    g_queue[g_write_idx] = (key_event_t){pressed, key, id, raw, source};
+    if ((!key && action != FOCUS_LOST) || !queue_space()) return;
+    g_queue[g_write_idx] = (key_event_t){action, key, id, raw, source};
     g_write_idx = (g_write_idx + 1U) % KEY_QUEUE_SIZE;
 }
 
@@ -265,6 +265,13 @@ static void parse_csi_params(
 }
 
 static void handle_csi_sequence(const char *params, size_t param_len, char final_ch) {
+    if (final_ch == 'O' && !param_len) {
+        /* Invalidate legacy timers now, but release held bindings in order.
+         * A single read can span both focus changes and new key presses. */
+        memset(g_legacy_active, 0, sizeof(g_legacy_active));
+        queue_key(FOCUS_LOST, 0, 0, 0, "focus_loss");
+        return;
+    }
     uint32_t code = 0, mods = 1, ev = 1;
     parse_csi_params(params, param_len, &code, &mods, &ev);
 
@@ -501,9 +508,21 @@ void kitty_input_poll(void) {
 int kitty_input_pop(int *pressed, unsigned char *doom_key) {
     while (g_read_idx != g_write_idx) {
         key_event_t e = g_queue[g_read_idx];
-        /* A single read can cross into the save editor. Resolve repeated
-         * ASCII bytes here, when we know whether they mean typing or a hold. */
-        if (e.action == LEGACY_REPEAT && g_context == KITTY_TEXT) {
+        if (e.action == FOCUS_LOST) {
+            /* Keep the marker at the front until every physical key has
+             * gone through the normal alias-aware release path. */
+            int i = 0;
+            while (i < MAX_HELD_KEYS && !g_held_keys[i].active) ++i;
+            if (i == MAX_HELD_KEYS) {
+                g_read_idx = (g_read_idx + 1U) % KEY_QUEUE_SIZE;
+                continue;
+            }
+            e.action = KEY_RELEASE;
+            e.phys_id = g_held_keys[i].phys_id;
+            e.key = g_held_keys[i].doom_key;
+        } else if (e.action == LEGACY_REPEAT && g_context == KITTY_TEXT) {
+            /* A single read can cross into the save editor. Resolve repeated
+             * ASCII bytes here, when we know whether they mean typing or a hold. */
             g_queue[g_read_idx].action = KEY_PRESS;
             e.action = KEY_RELEASE;
         } else {

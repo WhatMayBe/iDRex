@@ -15,9 +15,9 @@ The game saves the original terminal settings, disables canonical input, echo, s
 
 | Stage | Sequences or operation |
 | --- | --- |
-| Enter | `CSI ? 1049 h` switches to the alternate screen, `CSI ? 25 l` hides the cursor, `CSI > 11 u` enables Kitty Keyboard, and `CSI ? u` requests the active flags. The terminal is cleared and the cursor returns home. |
+| Enter | `CSI ? 1049 h` switches to the alternate screen, `CSI ? 25 l` hides the cursor, `CSI ? 1004 h` requests focus reports, `CSI > 11 u` enables Kitty Keyboard, and `CSI ? u` requests the active flags. The terminal is cleared and the cursor returns home. |
 | Resize | `SIGWINCH` sets a flag. At the next draw, `TIOCGWINSZ` refreshes character and pixel dimensions. A forced redraw stays pending through backpressure. |
-| Normal exit | Allow up to 100 ms for pending output, cancel any incomplete command, close synchronized output if necessary, mark program status done when enabled, delete image 1, pop the keyboard flags, and restore the cursor, screen, and terminal settings. |
+| Normal exit | Allow up to 100 ms for pending output, cancel any incomplete command, close synchronized output if necessary, mark program status done when enabled, delete image 1, pop the keyboard flags, disable focus reports, and restore the cursor, screen, and terminal settings. |
 | Signal exit | `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` use a separate best-effort handler with no allocation or drain loop. It restores terminal settings, removes the telemetry link or log, restores the signal default, and raises it again. |
 
 Terminal setup registers an idempotent exit handler. Fatal engine diagnostics are saved before upstream cleanup and printed on the normal screen. The build redirects only the upstream error function definition and the save-directory call site, leaving the checked-out engine untouched.

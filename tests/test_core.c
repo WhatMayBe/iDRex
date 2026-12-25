@@ -125,6 +125,43 @@ static void test_keyboard(void) {
     CHECK(kitty_input_quit_requested());
 }
 
+static void test_focus_loss(void) {
+    kitty_input_init();
+    /* Two physical aliases of both forward and fire, and a legacy key. */
+    feed("\033[?11u\033[119u\033[A\033[102u\033[57442ue");
+    CHECK(event(1, KEY_UPARROW));
+    CHECK(event(1, KEY_FIRE));
+    CHECK(event(1, KEY_USE));
+    CHECK(empty());
+    feed("\033[");
+    CHECK(empty());
+    feed("O\033[I");
+    int up = 0, fire = 0, use = 0, pressed;
+    unsigned char key;
+    while (kitty_input_pop(&pressed, &key)) {
+        CHECK(!pressed);
+        up += key == KEY_UPARROW;
+        fire += key == KEY_FIRE;
+        use += key == KEY_USE;
+    }
+    CHECK(up == 1 && fire == 1 && use == 1);
+    /* Repeated notifications and late key-ups must be harmless. */
+    feed("\033[O\033[119;1:3u\033[1;1:3A\033[102;1:3u\033[57442;1:3u\033[I");
+    CHECK(empty());
+    feed("e\033[119u");
+    CHECK(event(1, KEY_USE));
+    CHECK(event(1, KEY_UPARROW));
+    now += 500;
+    feed("");
+    CHECK(event(0, KEY_USE));
+    CHECK(empty());
+    feed("\033[O\033[I\033[119u\033[119;1:3u");
+    CHECK(event(0, KEY_UPARROW));
+    CHECK(event(1, KEY_UPARROW));
+    CHECK(event(0, KEY_UPARROW));
+    CHECK(empty());
+}
+
 static void test_automap(void) {
     kitty_input_init();
     feed("\033[102u\033[102;1:3u\033[102u\033[57442u\033[102;1:3u\033[57442;1:3u");
@@ -334,6 +371,7 @@ int main(void) {
     if (pipe(fds) || fcntl(fds[0], F_SETFL, O_NONBLOCK)) return 1;
     test_keyboard();
     test_text();
+    test_focus_loss();
     test_automap();
     test_pacing();
     test_video_rate();

@@ -43,6 +43,7 @@ static uint64_t now_us(void) {
  * Escape sequences sent to enter and exit "game mode" on /dev/tty:
  *   CSI ? 1049 h/l   alternate screen buffer (keeps shell scrollback intact)
  *   CSI ? 25 l/h     hide / restore text cursor
+ *   CSI ? 1004 h/l  request / stop reporting focus changes
  *   CSI > 11 u       push Kitty keyboard mode:
  *                      bit 0 (1) = disambiguate escape codes
  *                      bit 1 (2) = report press / repeat / release events
@@ -55,7 +56,7 @@ static uint64_t now_us(void) {
  */
 static const char k_enter_seq[] =
     "\x1b[?1049h"
-    "\x1b[?25l"
+    "\x1b[?25l\x1b[?1004h"
     "\x1b[>11u\x1b[?u"
     "\x1b[2J\x1b[H";
 
@@ -64,7 +65,7 @@ static const char k_status_done[] = "\x1b]7501;state=done:app=idrex\x1b\\";
 static const char k_exit_seq[] =
     "\x1b_Ga=d,d=i,i=1,q=2\x1b\\"
     "\x1b[<u"
-    "\x1b[?25h"
+    "\x1b[?1004l\x1b[?25h"
     "\x1b[?1049l";
 
 static void handle_sigwinch(int sig) {

@@ -31,6 +31,8 @@ Each physical key stores the binding selected on press. Doom receives the first 
 
 [DG_GetKey](../src/doomgeneric_rex.c) checks the engine's map, save-name, chat, and prompt flags at delivery time. It ends an input batch at a transition so the engine can change modes before translating an overlapping letter. On the automap, F toggles follow while Ctrl still fires. An [input patch](../src/patches/i_input.patch) passes printable characters to Doom independently of action bindings so typed codes work during play. The editor receives printable letters and spaces, including repeated legacy characters from the same read.
 
+During play, fire, use, and weapon selection each end the input batch so a press and release in one read still produce a button press for a game tick. The game and benchmark request terminal focus reports with `CSI ? 1004 h`. On focus loss (`CSI O`), the input queue releases all held keys through the same binding counts. This also handles a window switch that loses a key-up. Subsequent presses work normally even if the terminal omits the focus-in report. Terminals without focus reports still need normal key releases.
+
 Legacy input lacks releases. A 120 ms timer expires inactive keys, including unmodified arrows until a Kitty mode report or typed event establishes support for releases. Repeated input refreshes this timer. Real Kitty events can hold keys indefinitely.
 
 ## Title and program status
