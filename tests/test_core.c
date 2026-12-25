@@ -521,6 +521,36 @@ static void test_device_startup(void) {
     }
 }
 
+static void test_device_bursts(void) {
+    /* First 15 arrivals on a second Rex connection. Four packets catch
+     * up together at 165.820 ms. A 512-frame read then needs
+     * two whole packets of headroom before the next callback. */
+    const double times[] = {0, 9.673, 34.523, 56.926, 153.555, 165.820, 165.820,
+                            165.820, 165.820, 184.016, 200.696, 215.082, 234.628,
+                            263.643, 271.599};
+    audio_playback_t p = {0};
+    playback_reset(&p, 0);
+    int16_t pcm[REX_AUDIO_CHUNK_FRAMES * 2], out[4096 * 2];
+    for (size_t i = 0; i < sizeof(pcm)/sizeof(pcm[0]); ++i) pcm[i] = 8000;
+    size_t j = 0;
+    for (int i = 0; i <= 12; i++) {
+        double now = i * 512000.0 / REX_AUDIO_RATE;
+        while (j < sizeof(times)/sizeof(times[0]) && times[j] <= now) {
+            playback_receive(&p, pcm, times[j]);
+            ++j;
+        }
+        playback_render_frames(&p, out, 512, now);
+    }
+    CHECK(out[0] == 8000 && p.underruns == 0 && p.overruns == 0);
+
+    /* A startup slice can be larger than the reserve. Only the part
+     * after the silence prefix has to be available for playback. */
+    playback_reset(&p, 0);
+    for (int i = 0; i < 9; ++i) playback_receive(&p, pcm, i * 20);
+    playback_render_frames(&p, out, 4096, 180);
+    CHECK(out[0] == 0 && out[8191] == 8000 && p.playing);
+}
+
 static void test_pacing(void) {
     /* Each tick delivers an old frame, then a new one. The first may be
      * early or late. A duplicate must never spend the next deadline. */
@@ -665,6 +695,7 @@ int main(void) {
     test_device_playback();
     test_captured_audio();
     test_device_startup();
+    test_device_bursts();
     test_resize(0);
     test_resize(1);
     close(fds[0]);

@@ -27,6 +27,13 @@ static size_t target_frames(const audio_playback_t *p) {
     return target;
 }
 
+/* A device pull spanning several packets can only be replenished by a
+ * whole number of packets. Keep startup and the overflow limit in sync. */
+static size_t refill_frames(size_t frames) {
+    const size_t packet = REX_AUDIO_CHUNK_FRAMES;
+    return ((frames + packet - 1) / packet) * packet;
+}
+
 void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms) {
     if (!p->fixed_ms && p->last_packet_ms >= 0) {
         jitter_observe(&p->jitter, now_ms - p->last_packet_ms - 20, p->underrun_pending);
@@ -42,11 +49,15 @@ void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms) {
     /* Lowering an adaptive target must not move the overflow limit through
      * already queued audio. Let playback_step drain the excess gradually. */
     size_t limit = p->fixed_ms ? target_frames(p) : REX_AUDIO_RATE * JITTER_MAX_MS / 1000;
+    if (p->device_frames > REX_AUDIO_CHUNK_FRAMES) {
+        size_t block = refill_frames(p->device_frames);
+        /* Cover a partial startup pull and the next full device request
+         * even if the device block itself exceeds the network reserve. */
+        limit += block - REX_AUDIO_CHUNK_FRAMES;
+        if (limit < 2 * block) limit = 2 * block;
+    }
     limit += 3 * REX_AUDIO_CHUNK_FRAMES;
-    /* A large device slice collects several packets between reads. Always
-     * leave a free slot for the next write before deciding what to trim. */
-    if (p->device_frames > REX_AUDIO_CHUNK_FRAMES)
-        limit += p->device_frames - REX_AUDIO_CHUNK_FRAMES;
+    /* Leave room for the next write. */
     if (limit > CAPACITY - REX_AUDIO_CHUNK_FRAMES) limit = CAPACITY - REX_AUDIO_CHUNK_FRAMES;
     if (p->buffered_frames > limit) {
         size_t drop = p->buffered_frames - (p->fixed_ms ? target_frames(p) : limit);
@@ -63,7 +74,7 @@ void playback_receive(audio_playback_t *p, const int16_t *pcm, double now_ms) {
 static size_t startup_padding(const audio_playback_t *p, size_t target, double now_ms) {
     size_t frames = p->device_frames;
     size_t packet = REX_AUDIO_CHUNK_FRAMES;
-    size_t lead = frames > packet ? ((frames + packet - 1) / packet) * packet : frames;
+    size_t lead = frames > packet ? refill_frames(frames) : frames;
     double elapsed = (now_ms - p->last_packet_ms) * REX_AUDIO_RATE / 1000;
     double span = p->buffered_frames - packet + elapsed;
     double wait = target + lead - span;
@@ -81,7 +92,7 @@ void playback_render_frames(audio_playback_t *p, int16_t *dst, size_t frames, do
     size_t target = target_frames(p);
     if (!p->playing) {
         /* Keep packet-aligned output on the original whole-packet schedule. */
-        size_t needed = target > frames ? target : frames;
+        size_t needed = target;
         if (p->priming && frames == REX_AUDIO_CHUNK_FRAMES && now_ms - p->last_packet_ms < 20)
             needed += REX_AUDIO_CHUNK_FRAMES;
         if (p->buffered_frames < needed) {
@@ -96,6 +107,10 @@ void playback_render_frames(audio_playback_t *p, int16_t *dst, size_t frames, do
             if (pad == frames) return;
             dst += pad * REX_AUDIO_CHANNELS;
             frames -= pad;
+        }
+        if (p->buffered_frames < frames) {
+            memset(dst, 0, frames * REX_AUDIO_CHANNELS * sizeof(*dst));
+            return;
         }
         p->priming = 0;
         p->playing = 1;
