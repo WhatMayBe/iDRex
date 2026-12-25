@@ -235,9 +235,10 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     playback_reset(&g_audio, buffer_ms);
+    int target_ms = g_audio.jitter.target_ms;
 
     fprintf(stderr, "[idrex_audio] target=%s:%d buffer=%dms adaptive=%d output=%s exit_on_eof=%d\n",
-            host, port, g_audio.jitter.target_ms, !buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
+            host, port, target_ms, !buffer_ms, no_output ? "none" : "coreaudio", exit_on_eof);
 
     /* AudioQueueStart itself can block longer than the jitter buffer. Finish
      * it before connecting. The callback plays silence until the ring fills. */
@@ -299,6 +300,9 @@ int main(int argc, char **argv) {
         }
         pthread_mutex_lock(&g_lock);
         playback_receive(&g_audio, no_output ? NULL : chunk, rx_ms);
+        /* A reconnect resets playback before the next complete packet.
+         * Retain the last stream's target if shutdown happens in between. */
+        target_ms = g_audio.jitter.target_ms;
         pthread_mutex_unlock(&g_lock);
 
         int non_silent = 0;
@@ -320,7 +324,7 @@ int main(int argc, char **argv) {
             fprintf(stderr,
                     "[idrex_audio] chunks=%llu buf=%.1fms target=%dms ur=%llu ov=%llu ns=%.1f%%\n",
                     (unsigned long long)g_chunks_rx,
-                    buf_ms, g_audio.jitter.target_ms,
+                    buf_ms, target_ms,
                     (unsigned long long)ur,
                     (unsigned long long)ov,
                     g_chunks_rx ? (100.0 * (double)g_non_silent_chunks / (double)g_chunks_rx) : 0.0);
@@ -344,7 +348,7 @@ int main(int argc, char **argv) {
             "underruns=%llu overruns=%llu non_silent=%.1f%%\n",
             elapsed_s,
             (unsigned long long)g_chunks_rx,
-            reconnects, g_audio.jitter.target_ms,
+            reconnects, target_ms,
             ((double)g_bytes_rx / 1024.0) / elapsed_s,
             percentile(g_jit_samples, g_jit_count, 0.50),
             percentile(g_jit_samples, g_jit_count, 0.95),

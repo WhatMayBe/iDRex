@@ -74,16 +74,19 @@ class ReceiverTests(unittest.TestCase):
         self.assertIn("buffer=70ms", out)
 
     def test_bursts_increase_adaptive_target(self):
-        proc, conn = self.connect("--exit-on-eof", "--connect-timeout", "2")
+        proc, conn = self.connect("--connect-timeout", "2")
         conn.sendall(CHUNK)
         for _ in range(5):
             time.sleep(0.10)
             conn.sendall(CHUNK * 10)
         conn.close()
-        _, out = proc.communicate(timeout=2)
+        # The launcher can stop the receiver while it waits for a new stream.
+        # The summary should describe the last complete packet it received.
+        with self.server.accept()[0]:
+            proc.terminate()
+            _, out = proc.communicate(timeout=2)
         self.assertEqual(proc.returncode, 0, out)
-        self.assertIn("chunks=51", out)
-        self.assertIn("target=160ms", out)
+        self.assertIn("chunks=51 reconnects=0 target=160ms", out)
 
     def test_timeout_also_applies_on_reconnect(self):
         proc, conn = self.connect("--connect-timeout", "0.45")
