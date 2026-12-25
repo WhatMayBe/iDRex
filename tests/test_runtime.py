@@ -138,6 +138,33 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(log.finish(), 0)
                 self.assertFalse(run.exists())
 
+    def test_paired_failure_reports_the_error_even_when_log_is_late(self):
+        binary = self.home / ".local/bin/idrex"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(GAME)
+        for late in (True, False):
+            with self.subTest(late=late):
+                run = self.home / "pair"
+
+                def fail():
+                    with self.launch("idrex", "-file", "missing.wad", run_dir=run) as game:
+                        self.assertNotEqual(game.finish(), 0)
+                        self.assertIn(b"missing.wad", game.output)
+
+                if late:
+                    fail()
+                with self.launch("__log__", run_dir=run) as log:
+                    if not late:
+                        log.wait(lambda: (run / "log.pid").exists())
+                        fail()
+                    log.pump(3)
+                    if log.code is None:
+                        os.kill(log.pid, signal.SIGTERM)
+                        log.finish()
+                        self.fail("orphaned log pane")
+                    self.assertEqual(log.code, 0)
+                self.assertFalse(run.exists())
+
     def test_host_probe_uses_installed_binary(self):
         binary = self.home / ".local/bin/idrex"
         binary.parent.mkdir(parents=True)
@@ -258,11 +285,95 @@ class SaveTests(unittest.TestCase):
         stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/open-args\"\n")
         stub.chmod(0o755)
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--audio-open",
-                "--audio-pcm-port", "0", "--audio-ws-port", str(port)]
+                "--audio-ws-port", str(port)]
         with Terminal(self.home, args, env={"PATH": str(self.home)}) as t:
             result = self.home / "open-args"
             t.wait(lambda: result.exists() and result.stat().st_size)
             self.assertEqual(result.read_text().splitlines(), ["open", f"http://127.0.0.1:{port}"])
+            self.assertIn(f"audio=1 (pcm=0 ws={port})", t.log.read_text())
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+
+    def test_parallel_browser_games_open_distinct_listeners(self):
+        stub = self.home / "rex"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$2" > "$HOME/url"\n')
+        stub.chmod(0o755)
+        second_home = self.home / "second"
+        second_home.mkdir()
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--audio-open"]
+        env = {"PATH": str(self.home)}
+        with Terminal(self.home, args, env=env) as first, Terminal(second_home, args, env=env) as second:
+            urls = set()
+            for game, home in ((first, self.home), (second, second_home)):
+                url = home / "url"
+                game.wait(lambda: url.exists() and url.stat().st_size)
+                address = url.read_text().strip()
+                urls.add(address)
+                port = int(address.rsplit(":", 1)[1])
+                self.assertIn(f"audio=1 (pcm=0 ws={port})", game.log.read_text())
+            self.assertEqual(len(urls), 2)
+            for game in (first, second):
+                game.send(b"\x11")
+                self.assertEqual(game.finish(), 0)
+
+    def test_browser_audio_survives_occupied_pcm_port(self):
+        stub = self.home / "rex"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/open-args"\n')
+        stub.chmod(0o755)
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            with socket.socket() as web:
+                web.bind(("127.0.0.1", 0))
+                port = web.getsockname()[1]
+            args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--audio-open",
+                    "--audio-pcm-port", held.getsockname()[1], "--audio-ws-port", port]
+            with Terminal(self.home, args, env={"PATH": str(self.home)}) as t:
+                t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
+                t.pump(0.25)
+                t.send(b"\x11")
+                self.assertEqual(t.finish(), 0)
+                self.assertIn(f"audio=1 (pcm=0 ws={port})", t.log.read_text())
+                self.assertEqual((self.home / "open-args").read_text().splitlines(),
+                                 ["open", f"http://127.0.0.1:{port}"])
+
+    def test_explicit_busy_browser_port_does_not_open_a_different_game(self):
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            args = [GAME, "--audio-open", "--audio-ws-port", held.getsockname()[1], "-nosound"]
+            with Terminal(self.home, args, env={"PATH": str(self.home)}) as t:
+                self.assertNotEqual(t.finish(), 0)
+                self.assertNotIn(ENTER, t.output)
+                self.assertIn("--audio-ws-port", t.log.read_text())
+
+    def test_native_audio_survives_occupied_web_port(self):
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            with socket.socket() as raw:
+                raw.bind(("127.0.0.1", 0))
+                port = raw.getsockname()[1]
+            args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--audio",
+                    "--audio-pcm-port", port, "--audio-ws-port", held.getsockname()[1]]
+            with Terminal(self.home, args) as t:
+                t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
+                self.assertIn(f"audio=1 (pcm={port} ws=0)", t.log.read_text())
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    pass
+                t.send(b"\x11")
+                self.assertEqual(t.finish(), 0)
+
+    def test_renamed_base_matches_episode_mod(self):
+        wads = self.home / "wads"
+        wads.mkdir()
+        (wads / "freedoom2.wad").symlink_to(WADS / "freedoom2.wad")
+        (wads / "renamed.wad").symlink_to(WADS / "freedoom1.wad")
+        (wads / "mod.wad").write_bytes(struct.pack("<4sIIII8s", b"PWAD", 1, 12, 12, 0, b"E9M9"))
+        with Terminal(self.home, [GAME, "-file", "mod.wad", "-nosound", "-warp", 1, 1]) as t:
+            t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
+            self.assertIn("renamed.wad", t.log.read_text())
+            t.wait(lambda: b"E1M1" in t.output)
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
 
@@ -311,6 +422,48 @@ class SaveTests(unittest.TestCase):
             self.assertEqual(t.finish(), 0)
             self.assertFalse(b"\x1b]7501;" in t.output)
             self.assertFalse(b"\x1b]2;" in t.output)
+
+    def test_automap_follow_does_not_fire(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters", "-warp", 1, 1]
+        with Terminal(self.home, args) as t:
+            t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
+            t.pump(1.6)
+
+            def bullets():
+                t.send(b"\033[12;1:1~\033[12;1:3~")  # F2
+                t.pump(0.2)
+                t.send(b"\rs\r")
+                t.pump(0.6)
+                data = next(self.home.rglob("doomsav0.dsg")).read_bytes()
+                # In the vanilla player record ammo[4] precedes maxammo[4].
+                start = data.index(struct.pack("<4I", 200, 50, 300, 50)) - 16
+                return struct.unpack_from("<I", data, start)[0]
+
+            # F is pressed before Tab is released, in a single PTY write.
+            t.send(b"\033[9;1:1u\033[102;1:1u\033[9;1:3u")
+            t.pump(0.4)
+            t.send(b"\033[102;1:3u")
+            t.pump(0.35)
+            t.send(key("\t"))
+            t.pump(0.2)
+            self.assertEqual(bullets(), 50)
+            t.send(b"\033[102;1:1u")
+            t.pump(0.4)
+            t.send(b"\033[102;1:3u")
+            t.pump(0.4)
+            self.assertLess(bullets(), 50)
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+
+    def test_typed_level_change_keeps_mapped_letters(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters", "-warp", 1, 1]
+        with Terminal(self.home, args) as t:
+            t.wait(lambda: b"E1M1" in t.output and b"HP" in t.output)
+            t.pump(0.75)
+            t.send(b"".join(key(c) for c in "idclev12"))
+            t.wait(lambda: b"E1M2" in t.output, timeout=3)
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
 
     def test_save_names_preserve_action_keys_and_spaces(self):
         self.save("save 1")

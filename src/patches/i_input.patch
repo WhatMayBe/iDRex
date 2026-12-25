@@ -1,0 +1,19 @@
+--- a/i_input.c
++++ b/i_input.c
+@@ -40,6 +40,7 @@
+ #include "z_zone.h"
+ 
+ #include "doomgeneric.h"
++#include "kitty_input.h"
+ 
+ int vanilla_keyboard_mapping = 1;
+ 
+@@ -295,7 +296,7 @@
+             // (shift-translated, etc)
+             event.type = ev_keydown;
+             event.data1 = TranslateKey(key);
+-            event.data2 = GetTypedChar(key);
++            event.data2 = GetTypedChar(kitty_input_character());
+ 
+             if (event.data1 != 0)
+             {

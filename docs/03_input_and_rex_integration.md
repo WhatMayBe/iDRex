@@ -29,7 +29,7 @@ The parser recognizes Kitty letter and modifier reports (`CSI u`), arrow and fun
 
 Each physical key stores the binding selected on press. Doom receives the first press and final release of each binding. Holding W and Up keeps movement active until both are released, including if one key is released inside a menu.
 
-[DG_GetKey](../src/doomgeneric_rex.c) checks the engine's save-name and chat flags at delivery time. It ends an input batch at a menu or chat transition so the engine can change modes before translating an overlapping letter. The editor receives printable letters and spaces, including repeated legacy characters from the same read.
+[DG_GetKey](../src/doomgeneric_rex.c) checks the engine's map, save-name, chat, and prompt flags at delivery time. It ends an input batch at a transition so the engine can change modes before translating an overlapping letter. On the automap, F toggles follow while Ctrl still fires. An [input patch](../src/patches/i_input.patch) passes printable characters to Doom independently of action bindings so typed codes work during play. The editor receives printable letters and spaces, including repeated legacy characters from the same read.
 
 Legacy input lacks releases. A 120 ms timer expires inactive keys, including unmodified arrows until a Kitty mode report or typed event establishes support for releases. Repeated input refreshes this timer. Real Kitty events can hold keys indefinitely.
 
@@ -59,6 +59,6 @@ The standalone [Lua module](../rex/idrex.lua) registers four Command Palette act
 
 When `rex.exec.session` is available, the launcher checks `--rex-help` before calling `--list-wads` on the same executable used for gameplay. Older hosts fall back to `com.superlogical.terminal.list_dir` and filename heuristics. Picking a mod offers automatic base selection or an explicit non-shareware base. Commas separate mods in an explicit `pwad` argument. The picker keeps complete paths intact.
 
-The paired pane scripts share a run directory and exchange process IDs. Closing either pane closes its companion and removes the run files. The on-demand telemetry pane instead follows `/tmp/idrex_telemetry_<pid>.log` while the game lives. It can identify a running process by name, executable path, or program status.
+The paired pane scripts share a run directory and exchange process IDs. Closing either pane closes its companion and removes the run files. On a failed launch, the game pane prints the end of the log after terminal restoration. A log arriving after cleanup waits up to two seconds for a game before exiting. The on-demand telemetry pane instead follows `/tmp/idrex_telemetry_<pid>.log` while the game lives. It can identify a running process by name, executable path, or program status.
 
 See [audio streaming](04_audio_streaming_and_sync.md) for forwarding, reconnection, and cleanup. If a remote terminal no longer connects after sleep, check that the underlying Rex session can reconnect before troubleshooting the audio receiver.

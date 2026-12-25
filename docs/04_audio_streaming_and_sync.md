@@ -22,7 +22,7 @@ The producer sends one 20 ms chunk of 441 stereo frames every 20 ms. Each chunk 
 
 [rex_audio_srv.c](../src/rex_audio_srv.c) accepts up to eight connections per listener. Reads, writes, and accepts use nonblocking sockets. HTTP headers and body bytes resume at the last write offset. WebSocket audio starts only after the full upgrade response has been sent. Each binary message carries a 32-bit sequence number, a 32-bit monotonic server timestamp in milliseconds, and the PCM chunk. The native stream contains the raw PCM bytes alone.
 
-A slow client can miss a chunk when the socket accepts no bytes. A partial audio packet closes that connection to prevent framing errors. Shutdown stops and joins the mixer, clears the sink, and stops the listener thread. Setting `--audio-pcm-port 0` or `--audio-ws-port 0` disables that listener. `--audio-open` needs the WebSocket listener.
+A slow client can miss a chunk when the socket accepts no bytes. A partial audio packet closes that connection to prevent framing errors. Shutdown stops and joins the mixer, clears the sink, and stops the listener thread. Setting `--audio-pcm-port 0` or `--audio-ws-port 0` disables that listener. The listeners bind independently. If neither is available, startup fails before the game takes over the terminal. `--audio-open` needs a WebSocket listener and leaves PCM disabled unless a port was requested explicitly. The browser uses a free loopback port if the default is busy. Explicit ports are never silently substituted. The launcher opens only a URL bound by this process.
 
 ## Receivers
 

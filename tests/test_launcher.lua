@@ -83,10 +83,10 @@ assert(launched.options.command[10] == supervisor[9])
 supervisor = nil
 rex.exec.start = nil
 actions.idrex_audio(ctx, {wad = "doom2.wad"})
-assert(not supervisor and launched.options.command[8] == "--audio-open")
+assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0")
 rex.exec.start = capture_supervisor
 actions.idrex_audio(ctx, {wad = "doom2.wad", browser = true})
-assert(not supervisor and launched.options.command[8] == "--audio-open")
+assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0")
 io.open = original_open
 
 actions.idrex(ctx, {wad = "game.wad", pwad = "a.wad, b c.wad", logs = true})

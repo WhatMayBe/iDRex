@@ -123,20 +123,43 @@ static void test_keyboard(void) {
     CHECK(kitty_input_quit_requested());
 }
 
+static void test_automap(void) {
+    kitty_input_init();
+    feed("\033[102u\033[102;1:3u\033[102u\033[57442u\033[102;1:3u\033[57442;1:3u");
+    CHECK(event(1, KEY_FIRE));
+    CHECK(kitty_input_character() == 'f');
+    kitty_input_set_context(KITTY_AUTOMAP);
+    CHECK(event(0, KEY_FIRE));
+    CHECK(event(1, 'f'));
+    CHECK(event(1, KEY_FIRE));
+    kitty_input_set_context(KITTY_GAME);
+    CHECK(event(0, 'f'));
+    CHECK(event(0, KEY_FIRE));
+    CHECK(empty());
+
+    feed("\033[100u\033[100;1:3u\033[D\033[1;1:3D");
+    CHECK(event(1, KEY_STRAFE_R));
+    CHECK(kitty_input_character() == 'd');
+    CHECK(event(0, KEY_STRAFE_R));
+    CHECK(event(1, KEY_LEFTARROW));
+    CHECK(kitty_input_character() == KEY_LEFTARROW);
+    CHECK(event(0, KEY_LEFTARROW));
+}
+
 static void test_text(void) {
     kitty_input_init();
     feed("\033[119u\033[119;1:3u\033[97u\033[97;1:3u");
     CHECK(event(1, KEY_UPARROW));
-    kitty_input_set_text_mode(1);
+    kitty_input_set_context(KITTY_TEXT);
     CHECK(event(0, KEY_UPARROW));
     CHECK(event(1, 'a'));
-    kitty_input_set_text_mode(0);
+    kitty_input_set_context(KITTY_GAME);
     CHECK(event(0, 'a'));
     CHECK(empty());
 
     /* A burst can already be queued when the editor becomes active. */
     feed("ee ");
-    kitty_input_set_text_mode(1);
+    kitty_input_set_context(KITTY_TEXT);
     CHECK(event(1, 'e'));
     CHECK(event(0, 'e'));
     CHECK(event(1, 'e'));
@@ -147,7 +170,7 @@ static void test_text(void) {
     CHECK(event(0, ' '));
     CHECK(empty());
 
-    kitty_input_set_text_mode(0);
+    kitty_input_set_context(KITTY_GAME);
     feed("www");
     CHECK(event(1, KEY_UPARROW));
     CHECK(empty());
@@ -228,6 +251,7 @@ int main(void) {
     if (pipe(fds) || fcntl(fds[0], F_SETFL, O_NONBLOCK)) return 1;
     test_keyboard();
     test_text();
+    test_automap();
     test_pacing();
     test_jitter();
     test_resize(0);

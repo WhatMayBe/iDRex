@@ -34,6 +34,7 @@ static int is_doom2_map_lump(const unsigned char *name) {
         && toupper(name[2]) == 'P'
         && isdigit(name[3])
         && isdigit(name[4])
+        && (name[3] != '0' || name[4] != '0')
         && (name[5] == '\0' || name[5] == ' ');
 }
 
@@ -46,10 +47,9 @@ static int is_doom1_map_lump(const unsigned char *name) {
         && (name[4] == '\0' || name[4] == ' ');
 }
 
-static wad_kind_t inspect_wad_file(const char *path, int *out_is_doom2_map) {
-    if (out_is_doom2_map) {
-        *out_is_doom2_map = -1;
-    }
+static wad_kind_t inspect_wad_file(const char *path, int *maps, int *shareware) {
+    if (maps) *maps = 0;
+    if (shareware) *shareware = 0;
 
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -70,36 +70,39 @@ static wad_kind_t inspect_wad_file(const char *path, int *out_is_doom2_map) {
         fclose(f);
         return WAD_KIND_UNKNOWN;
     }
-    if (memcmp(hdr, "IWAD", 4) == 0) {
-        fclose(f);
-        return WAD_KIND_IWAD;
-    }
-    if (memcmp(hdr, "PWAD", 4) != 0) {
-        fclose(f);
-        return WAD_KIND_UNKNOWN;
-    }
+    wad_kind_t kind = WAD_KIND_UNKNOWN;
+    if (!memcmp(hdr, "IWAD", 4)) kind = WAD_KIND_IWAD;
+    if (!memcmp(hdr, "PWAD", 4)) kind = WAD_KIND_PWAD;
 
-    if (out_is_doom2_map != NULL) {
-        if (fseek(f, (long)infotableofs, SEEK_SET) == 0) {
+    if (maps && kind != WAD_KIND_UNKNOWN) {
+        int full_episode_game = 0;
+        if (fseek(f, (long)infotableofs, SEEK_SET) != 0) kind = WAD_KIND_UNKNOWN;
+        for (uint32_t i = 0; i < numlumps && kind != WAD_KIND_UNKNOWN; i++) {
             unsigned char entry[16];
-            for (uint32_t i = 0; i < numlumps; i++) {
-                if (fread(entry, 1, sizeof(entry), f) != sizeof(entry)) {
-                    break;
+            if (fread(entry, 1, sizeof(entry), f) != sizeof(entry)) {
+                kind = WAD_KIND_UNKNOWN;
+                break;
+            }
+            const unsigned char *name = entry + 8;
+            if (kind == WAD_KIND_PWAD) {
+                if (is_doom1_map_lump(name)) *maps |= WAD_EPISODE;
+                if (is_doom2_map_lump(name)) *maps |= WAD_NUMBERED;
+            } else {
+                /* Match D_IdentifyVersion for renamed games. An episode
+                 * IWAD without E3M1 or E4M1 cannot accept -file. */
+                if (is_doom1_map_lump(name) && name[3] == '1') {
+                    if (!*maps && name[1] == '1') *maps = WAD_EPISODE;
+                    if (name[1] == '3' || name[1] == '4') full_episode_game = 1;
                 }
-                if (is_doom2_map_lump(entry + 8)) {
-                    *out_is_doom2_map = 1;
-                    break;
-                }
-                if (is_doom1_map_lump(entry + 8)) {
-                    *out_is_doom2_map = 0;
-                    break;
+                if (!*maps && is_doom2_map_lump(name) && name[3] == '0' && name[4] == '1') {
+                    *maps = WAD_NUMBERED;
                 }
             }
         }
+        if (shareware) *shareware = *maps == WAD_EPISODE && !full_episode_game;
     }
-
     fclose(f);
-    return WAD_KIND_PWAD;
+    return kind;
 }
 
 /* Use the same directory precedence for CLI arguments, automatic selection,
@@ -174,33 +177,27 @@ static char *resolve(const char *name) {
 
 char *rex_wad_resolve(const char *name, wad_kind_t *kind, int *map_hint) {
     char *path = resolve(name);
-    if (path) *kind = inspect_wad_file(path, map_hint);
+    if (path) *kind = inspect_wad_file(path, map_hint, NULL);
     return path;
 }
 
-/* Lower ranks win within a directory. For a map mod, prefer a compatible
- * base even when an earlier directory has only games from the other family. */
-static int rank_iwad(const char *name, int map_hint, size_t dir) {
+/* The engine assigns known missions by name before checking map markers.
+ * A mislabeled file must agree with both when selecting a base for a mod. */
+static int rank_iwad(const char *name, int hint) {
     static const struct {
         const char *name;
         int family;
     } games[] = {
-        {"doom.wad", 0}, {"doomu.wad", 0}, {"doom2.wad", 1},
-        {"freedoom1.wad", 0}, {"freedoom2.wad", 1}, {"doom1.wad", 0},
-        {"tnt.wad", 1}, {"plutonia.wad", 1}, {"freedm.wad", 1},
-        {"chex.wad", 0}, {"hacx.wad", 1},
+        {"doom.wad", WAD_EPISODE}, {"doomu.wad", WAD_EPISODE}, {"doom2.wad", WAD_NUMBERED},
+        {"freedoom1.wad", WAD_EPISODE}, {"freedoom2.wad", WAD_NUMBERED},
+        {"doom1.wad", WAD_EPISODE}, {"tnt.wad", WAD_NUMBERED}, {"plutonia.wad", WAD_NUMBERED},
+        {"freedm.wad", WAD_NUMBERED}, {"chex.wad", WAD_EPISODE}, {"hacx.wad", WAD_NUMBERED},
     };
-    size_t n = sizeof(games) / sizeof(games[0]);
-    size_t game = 0;
-    while (game < n && strcasecmp(name, games[game].name)) ++game;
-    /* Sort by compatibility first, then search path, then title preference.
-     * A duplicate name in a later directory must not displace a local copy. */
-    int tier = 0;
-    if (map_hint >= 0) {
-        if (game == n) tier = 2;
-        else if (games[game].family != map_hint) tier = 1;
+    int n = sizeof(games) / sizeof(games[0]);
+    for (int i = 0; i < n; i++) {
+        if (!strcasecmp(name, games[i].name)) return hint && games[i].family != hint ? -1 : i;
     }
-    return (int)((tier * MAX_SEARCH_DIRS + dir) * (n + 1) + game);
+    return n;
 }
 
 static char *scan_wads(int list, int has_mods, int hint) {
@@ -216,7 +213,8 @@ static char *scan_wads(int list, int has_mods, int hint) {
             const char *name = entry->d_name;
             char path[PATH_MAX];
             if (!has_wad_ext(name) || !candidate_path(path, dirs.path[i], name)) continue;
-            wad_kind_t kind = inspect_wad_file(path, NULL);
+            int maps = 0, shareware = 0;
+            wad_kind_t kind = inspect_wad_file(path, has_mods ? &maps : NULL, &shareware);
             if (kind == WAD_KIND_UNKNOWN) continue;
             if (list) {
                 if (!strpbrk(path, "\t\r\n")) {
@@ -224,21 +222,23 @@ static char *scan_wads(int list, int has_mods, int hint) {
                 }
                 continue;
             }
-            if (kind != WAD_KIND_IWAD || (has_mods && !strcasecmp(name, "doom1.wad"))) continue;
-            int rank = rank_iwad(name, hint, i);
+            if (kind != WAD_KIND_IWAD || (hint && maps != hint)) continue;
+            if (has_mods && (shareware || !strcasecmp(name, "doom1.wad"))) continue;
+            int rank = rank_iwad(name, hint);
+            if (rank < 0) continue;
             if (rank < best_rank || (rank == best_rank && strcmp(path, best) < 0)) {
                 best_rank = rank;
                 strcpy(best, path);
             }
         }
         closedir(dp);
-        if (best[0] && hint < 0) break;
+        if (best[0]) break;
     }
     return best[0] ? strdup(best) : NULL;
 }
 
 void rex_wad_list(void) {
-    scan_wads(1, 0, -1);
+    scan_wads(1, 0, 0);
 }
 
 char *rex_wad_find_base(int has_mods, int map_hint) {

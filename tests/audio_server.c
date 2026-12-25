@@ -14,8 +14,8 @@
 
 int main(int argc, char **argv) {
     CHECK(argc == 3);
-    rex_audio_srv_config_t cfg = {atoi(argv[1]), atoi(argv[2])};
-    rex_audio_srv_config_t clash = {cfg.pcm_port, cfg.pcm_port};
+    rex_audio_srv_config_t cfg = {.pcm_port = atoi(argv[1]), .ws_port = atoi(argv[2])};
+    rex_audio_srv_config_t clash = {.pcm_port = cfg.pcm_port, .ws_port = cfg.pcm_port};
     CHECK(rex_audio_srv_start(&clash) == -1);
     CHECK(rex_audio_srv_get_stats().pcm_port == 0);
     CHECK(rex_audio_srv_start(&cfg) == 0);

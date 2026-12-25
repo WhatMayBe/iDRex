@@ -53,7 +53,8 @@ static held_key_t g_held_keys[MAX_HELD_KEYS];
 static uint8_t g_doom_refcount[256];
 static legacy_key_t g_legacy_active[MAX_LEGACY_ACTIVE];
 static int g_quit_requested = 0;
-static int g_text_mode;
+static kitty_input_context_t g_context;
+static unsigned char g_character;
 static int g_kitty_events;
 static uint64_t g_escape_deadline;
 static kitty_input_debug_cb g_debug_cb = NULL;
@@ -142,9 +143,14 @@ static unsigned char map_codepoint_to_doom(uint32_t cp) {
  */
 static int translate_edge(const key_event_t *e, unsigned char *key) {
     unsigned char dk = e->key;
-    if (g_text_mode && (e->phys_id & 0xff000000U) != KEY_CSI &&
-        (e->phys_id & 0xff000000U) != KEY_SS3 && e->raw >= 32 && e->raw < 127) {
-        dk = (unsigned char)tolower((int)e->raw);
+    uint32_t source = e->phys_id & 0xff000000U;
+    g_character = dk;
+    if ((source == KEY_KITTY || source == KEY_PLAIN) && e->raw >= 32 && e->raw < 127) {
+        g_character = (unsigned char)tolower((int)e->raw);
+        /* F toggles follow on the map. Ctrl still fires there. */
+        if (g_context == KITTY_TEXT || (g_context == KITTY_AUTOMAP && g_character == 'f')) {
+            dk = g_character;
+        }
     }
 
     held_key_t *slot = NULL;
@@ -345,7 +351,8 @@ void kitty_input_init(void) {
     g_write_idx = 0;
     g_read_len = 0;
     g_quit_requested = 0;
-    g_text_mode = 0;
+    g_context = KITTY_GAME;
+    g_character = 0;
     g_kitty_events = 0;
     g_escape_deadline = 0;
     memset(g_held_keys, 0, sizeof(g_held_keys));
@@ -353,8 +360,12 @@ void kitty_input_init(void) {
     memset(g_legacy_active, 0, sizeof(g_legacy_active));
 }
 
-void kitty_input_set_text_mode(int active) {
-    g_text_mode = active;
+void kitty_input_set_context(kitty_input_context_t context) {
+    g_context = context;
+}
+
+unsigned char kitty_input_character(void) {
+    return g_character;
 }
 
 void kitty_input_set_debug_cb(kitty_input_debug_cb cb) {
@@ -492,7 +503,7 @@ int kitty_input_pop(int *pressed, unsigned char *doom_key) {
         key_event_t e = g_queue[g_read_idx];
         /* A single read can cross into the save editor. Resolve repeated
          * ASCII bytes here, when we know whether they mean typing or a hold. */
-        if (e.action == LEGACY_REPEAT && g_text_mode) {
+        if (e.action == LEGACY_REPEAT && g_context == KITTY_TEXT) {
             g_queue[g_read_idx].action = KEY_PRESS;
             e.action = KEY_RELEASE;
         } else {

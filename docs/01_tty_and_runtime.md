@@ -47,7 +47,7 @@ The output buffer holds a single frame plus up to 1 KiB of control messages. A w
 4. `/opt/homebrew/share/idrex`
 5. `/usr/local/share/idrex`
 
-Directory aliases are deduplicated. The header identifies each WAD as a base game (`IWAD`) or a mod (`PWAD`). Without mods, automatic selection prefers the first directory containing a base game. A mod with `ExMy` or `MAPxx` markers can select a compatible game in another directory. Automatic mod selection excludes `doom1.wad` shareware. An explicit `-iwad` overrides the heuristic. A PWAD supplied with `-iwad` joins the ordered mod list. Missing mods abort startup.
+Directory aliases are deduplicated. The header identifies each WAD as a base game (`IWAD`) or a mod (`PWAD`). Without mods, automatic selection prefers the first directory containing a base game. With map mods, the first directory containing a compatible base wins. The mod markers `ExMy` and `MAPxx` must match the base game's `E1M1` or `MAP01` marker. Renaming the game does not hide its map family. Automatic selection skips shareware and checks known filenames against the engine's mission assignments. Mixed map families and missing matches require an explicit `-iwad`. A PWAD supplied with `-iwad` joins the ordered mod list. Missing mods abort startup.
 
 [rex_saves.c](../src/rex_saves.c) computes a content identifier from the length and bytes of each loaded WAD in engine order. It uses the engine's existing SHA-1 implementation for identification. The default path is `$XDG_DATA_HOME/idrex/saves/<id>/`, `$HOME/.local/share/idrex/saves/<id>/`, or `./.savegame/<id>/` when neither home is available. An explicit `--save-dir PATH` bypasses grouping for both read and write access. Legacy slots are never copied automatically.
 

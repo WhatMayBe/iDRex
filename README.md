@@ -39,7 +39,7 @@ Choose **iDRex: Play…** in the Command Palette, run `rex do idrex`, or type `i
 
 ## Games, mods, and saves
 
-Put games in `~/.local/share/idrex/wads/` and mods in `~/.local/share/idrex/pwads/` on the server. Both directories are searched. `idrex --list-wads` prints the type and absolute path of each recognized file without starting Doom. Hosts with `rex.exec.session` and a current iDRex binary use the same header-based discovery in the picker. Older hosts infer types from names and folders.
+Put games in `~/.local/share/idrex/wads/` and mods in `~/.local/share/idrex/pwads/` on the server. Both directories are searched. `idrex --list-wads` prints the type and absolute path of each recognized file without starting Doom. Hosts with `rex.exec.session` and a current iDRex binary use the same header-based discovery in the picker. Older hosts infer types from names and folders. With map mods, automatic selection checks the map markers in the installed games, including renamed files. Use `-iwad` to choose the base yourself, especially for mods that mix `ExMy` and `MAPxx` levels.
 
 ```sh
 idrex -iwad freedoom1.wad
@@ -69,6 +69,8 @@ idrex_audio --port 1993 --connect-timeout 15
 idrex --audio-open
 ```
 
+`--audio-open` starts just the browser listener by default. If port 1994 is busy, it opens a free port. An explicit `--audio-ws-port` must be available. `--audio` requests both listeners and keeps either one running if the other port is busy. Set a port to zero to disable that listener.
+
 Both receivers start with a 60 ms buffer and adjust between 40 and 160 ms. For a fixed target, pass `--buffer-ms 70` to the native client or turn off automatic adjustment in the browser. The native client retries interrupted streams. `--exit-on-eof` stops after an established stream ends. `--connect-timeout` bounds the wait for a complete packet at startup and on reconnection.
 
 The mixer streams sound effects only. Audio can lag video on a congested tunnel. Lower `--fps` to reduce traffic. Safari may suspend a background tab on iOS. See [audio transport and buffering](docs/04_audio_streaming_and_sync.md) for protocol details and historical measurements.
@@ -95,6 +97,7 @@ Tests use Python 3.9+, disposable terminals and homes, loopback sockets, and sil
 | Fire / Use | `Ctrl` or `F` / `Space` or `E` |
 | Run / Weapons | `Shift` / `1`–`7` |
 | Menu / Automap | `Esc` / `Tab` (`=`/`-` zoom) |
+| Automap follow / grid | `F` / `G` while the map is open. `Ctrl` still fires. |
 | Quit | `Ctrl+Q` or `Ctrl+C` |
 
 ## Credits

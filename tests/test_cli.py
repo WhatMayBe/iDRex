@@ -42,6 +42,26 @@ class CommandLineTests(unittest.TestCase):
         self.assertCountEqual(entries, [f"{kind}\t{self.home / name}" for name, kind in games.items()
                                          if kind != "DATA" and name.lower().endswith(".wad")])
 
+    def test_automatic_selection_requires_a_compatible_base(self):
+        mods = self.home / "mods"
+        mods.mkdir()
+        for name, kind, marker in (("doom2.wad", b"IWAD", b"MAP01"),
+                                   ("episode.wad", b"PWAD", b"E1M2"),
+                                   ("numbered.wad", b"PWAD", b"MAP02")):
+            (mods / name).write_bytes(struct.pack("<4sIIII8s", kind, 1, 12, 12, 0, marker))
+        # A host with a system-wide game may actually have a good match.
+        others = [line for line in self.command("idrex", "--list-wads").stdout.splitlines()
+                  if line.startswith("IWAD") and str(mods) not in line]
+        if not others:
+            result = self.command("idrex", "-file", "episode.wad")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no compatible ExMy", result.stderr)
+            self.assertNotIn("/dev/tty", result.stderr)
+        result = self.command("idrex", "-file", "episode.wad", "numbered.wad")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mix ExMy and MAPxx", result.stderr)
+        self.assertIn("-iwad", result.stderr)
+
     def test_invalid_options_fail_before_opening_terminal(self):
         cases = [
             ("idrex", "--fps"), ("idrex", "--fps", "30fps"),

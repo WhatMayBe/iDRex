@@ -167,9 +167,11 @@ static int bind_loopback_listener(int port, int *out_port) {
     }
 
     socklen_t alen = sizeof(addr);
-    if (getsockname(fd, (struct sockaddr *)&addr, &alen) == 0 && out_port) {
-        *out_port = (int)ntohs(addr.sin_port);
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        close(fd);
+        return -1;
     }
+    *out_port = (int)ntohs(addr.sin_port);
     return fd;
 }
 
@@ -393,7 +395,7 @@ static void *srv_thread_main(void *arg) {
 
 int rex_audio_srv_start(const rex_audio_srv_config_t *cfg) {
     if (!cfg || g_srv_running || cfg->pcm_port < 0 || cfg->pcm_port > 65535 ||
-        cfg->ws_port < 0 || cfg->ws_port > 65535 || (!cfg->pcm_port && !cfg->ws_port)) return -1;
+        cfg->ws_port < 0 || cfg->ws_port > 65535 || cfg->pcm_port == cfg->ws_port) return -1;
     signal(SIGPIPE, SIG_IGN);
 
     pthread_mutex_lock(&g_srv_lock);
@@ -407,21 +409,15 @@ int rex_audio_srv_start(const rex_audio_srv_config_t *cfg) {
 
     if (cfg->pcm_port > 0) {
         g_pcm_listen_fd = bind_loopback_listener(cfg->pcm_port, &g_bound_pcm_port);
-        if (g_pcm_listen_fd < 0) {
-            pthread_mutex_unlock(&g_srv_lock);
-            return -1;
-        }
     }
     if (cfg->ws_port > 0) {
         g_ws_listen_fd = bind_loopback_listener(cfg->ws_port, &g_bound_ws_port);
-        if (g_ws_listen_fd < 0) {
-            if (g_pcm_listen_fd >= 0) { close(g_pcm_listen_fd); g_pcm_listen_fd = -1; }
-            g_bound_pcm_port = 0;
-            pthread_mutex_unlock(&g_srv_lock);
-            return -1;
+        if (g_ws_listen_fd < 0 && cfg->allow_ws_fallback) {
+            g_ws_listen_fd = bind_loopback_listener(0, &g_bound_ws_port);
         }
     }
     pthread_mutex_unlock(&g_srv_lock);
+    if (g_pcm_listen_fd < 0 && g_ws_listen_fd < 0) return -1;
 
     g_srv_stop = 0;
     if (pthread_create(&g_srv_thread, NULL, srv_thread_main, NULL) != 0) {

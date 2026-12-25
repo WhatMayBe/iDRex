@@ -10,6 +10,7 @@
 typedef struct {
     int pcm_port;       /* Raw TCP S16LE stereo PCM listener (0 disables). */
     int ws_port;        /* HTTP + WebSocket AudioWorklet listener (0 disables). */
+    int allow_ws_fallback; /* Use a free port if the implicit browser port is busy. */
 } rex_audio_srv_config_t;
 
 typedef struct {
@@ -22,9 +23,8 @@ typedef struct {
 } rex_audio_srv_stats_t;
 
 /*
- * Start loopback listeners on 127.0.0.1 for Spike B (raw TCP PCM) and
- * Spike A (HTTP + RFC 6455 WebSocket serving an AudioWorklet player).
- * Returns 0 on success, -1 on failure.
+ * Bind both requested loopback listeners independently. Return 0 when at
+ * least one is listening, -1 on failure. Check stats for actual ports.
  */
 int rex_audio_srv_start(const rex_audio_srv_config_t *cfg);
 

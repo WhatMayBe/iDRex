@@ -8,8 +8,17 @@ typedef void (*kitty_input_debug_cb)(int pressed, unsigned char doom_key, uint32
 /* Reset parser state and ring buffer. */
 void kitty_input_init(void);
 
-/* Preserve printable characters while editing a save name or chat message. */
-void kitty_input_set_text_mode(int active);
+typedef enum {
+    KITTY_GAME,
+    KITTY_AUTOMAP,
+    KITTY_TEXT
+} kitty_input_context_t;
+
+/* Set at delivery time. A single read can open the map or a text editor. */
+void kitty_input_set_context(kitty_input_context_t context);
+
+/* Character of the most recent press before gameplay aliases and shift. */
+unsigned char kitty_input_character(void);
 
 /*
  * Optional callback invoked on every parsed press/release event (used by

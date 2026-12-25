@@ -286,21 +286,26 @@ uint32_t DG_GetTicksMs(void) {
 }
 
 int DG_GetKey(int *pressed, unsigned char *key) {
-    extern int saveStringEnter;
+    extern int saveStringEnter, messageToPrint;
     extern boolean chat_on;
     static int end_batch;
 
-    /* I_GetEvent queues presses until a release. Give Doom a chance to
-     * change text mode before translating a key overlapping Enter or chat. */
+    /* End the event batch at a context switch. Doom must process Tab,
+     * Enter, or a prompt before we translate an overlapping second key. */
     if (end_batch) {
         end_batch = 0;
         return 0;
     }
-    kitty_input_set_text_mode(saveStringEnter || chat_on);
+    kitty_input_context_t context = KITTY_GAME;
+    if (saveStringEnter || chat_on || messageToPrint) context = KITTY_TEXT;
+    else if (automapactive && !menuactive) context = KITTY_AUTOMAP;
+    kitty_input_set_context(context);
     kitty_input_poll();
     if (!kitty_input_pop(pressed, key)) return 0;
     if (*pressed) {
-        end_batch = *key == KEY_ENTER || *key == KEY_ESCAPE || *key == key_menu_forward;
+        end_batch = *key == KEY_ENTER || *key == KEY_ESCAPE || *key == key_menu_forward ||
+                    *key == key_map_toggle || *key == key_menu_quit || *key == key_menu_qsave ||
+                    *key == key_menu_qload || *key == key_menu_endgame || messageToPrint;
         if (netgame && !chat_on) {
             if (*key == key_multi_msg) end_batch = 1;
             for (int i = 0; i < MAXPLAYERS; ++i) {
@@ -394,7 +399,8 @@ int main(int argc, char **argv) {
     char **doom_argv = calloc((size_t)argc + 6, sizeof(*doom_argv));
     char **mods = calloc((size_t)argc, sizeof(*mods));
     char *base = NULL;
-    int mod_count = 0, hint = -1, result = 1;
+    int mod_count = 0, hint = 0, result = 1;
+    int pcm_explicit = 0, ws_explicit = 0;
     if (!doom_argv || !mods) goto done;
 
     int doom_argc = 0;
@@ -421,7 +427,10 @@ int main(int argc, char **argv) {
             g_enable_audio = 1;
             if (!strcmp(arg, "--audio-open")) g_audio_open = 1;
         } else if (!strcmp(arg, "--audio-pcm-port") || !strcmp(arg, "--audio-ws-port")) {
-            int *port = !strcmp(arg, "--audio-pcm-port") ? &g_audio_pcm_port : &g_audio_ws_port;
+            int is_pcm = !strcmp(arg, "--audio-pcm-port");
+            if (is_pcm) pcm_explicit = 1;
+            else ws_explicit = 1;
+            int *port = is_pcm ? &g_audio_pcm_port : &g_audio_ws_port;
             if (!rex_int_arg(arg, argv[++i], 0, 65535, port)) goto done;
             g_enable_audio = 1;
         } else if (!strcmp(arg, "--version")) {
@@ -461,7 +470,7 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "idrex: cannot read mod '%s'\n", path);
                         goto done;
                     }
-                    if (hint < 0) hint = map_hint;
+                    hint |= map_hint;
                 }
             } while (!is_iwad && argv[i + 1] && argv[i + 1][0] != '-');
         } else {
@@ -469,7 +478,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!base) base = rex_wad_find_base(mod_count != 0, hint);
+    if (!base) {
+        if (hint == (WAD_EPISODE | WAD_NUMBERED)) {
+            fprintf(stderr, "idrex: mods mix ExMy and MAPxx maps. Choose a base with -iwad.\n");
+            goto done;
+        }
+        base = rex_wad_find_base(mod_count != 0, hint);
+        if (!base && hint) {
+            fprintf(stderr, "idrex: no compatible %s game for this mod. Install one or specify -iwad.\n",
+                    hint == WAD_EPISODE ? "ExMy" : "MAPxx");
+            goto done;
+        }
+    }
     if (base) {
         doom_argv[doom_argc++] = "-iwad";
         doom_argv[doom_argc++] = base;
@@ -482,6 +502,7 @@ int main(int argc, char **argv) {
     }
     doom_argv[doom_argc] = NULL;
 
+    if (g_audio_open && !pcm_explicit) g_audio_pcm_port = 0;
     if (g_enable_audio && ((!g_audio_ws_port && (!g_audio_pcm_port || g_audio_open)) ||
                            g_audio_pcm_port == g_audio_ws_port)) {
         fprintf(stderr, "idrex: enable distinct audio ports and a WebSocket port for --audio-open\n");
@@ -492,16 +513,30 @@ int main(int argc, char **argv) {
         rex_audio_srv_config_t acfg = {
             .pcm_port = g_audio_pcm_port,
             .ws_port = g_audio_ws_port,
+            .allow_ws_fallback = g_audio_open && !ws_explicit,
         };
-        if (rex_audio_srv_start(&acfg) == 0) {
-            atexit(shutdown_audio);
-            rex_sound_set_sink(rex_audio_srv_push_pcm, NULL);
-            rex_sound_set_enabled(1);
-        } else {
-            g_enable_audio = 0;
-            fprintf(stderr, "idrex: warning: failed to bind audio server (pcm=%d ws=%d)\n",
+        if (rex_audio_srv_start(&acfg) != 0) {
+            fprintf(stderr, "idrex: cannot start requested audio (pcm=%d ws=%d). "
+                    "Try another --audio-pcm-port or --audio-ws-port.\n",
                     g_audio_pcm_port, g_audio_ws_port);
+            goto done;
         }
+        rex_audio_srv_stats_t bound = rex_audio_srv_get_stats();
+        if (g_audio_pcm_port && !bound.pcm_port) {
+            fprintf(stderr, "idrex: warning: PCM port %d unavailable\n", g_audio_pcm_port);
+        }
+        if (g_audio_ws_port && !bound.ws_port) {
+            fprintf(stderr, "idrex: browser port %d unavailable. Try --audio-ws-port.\n", g_audio_ws_port);
+            if (g_audio_open) {
+                rex_audio_srv_stop();
+                goto done;
+            }
+        }
+        /* Only open the browser on a listener owned by this game. */
+        g_audio_ws_port = bound.ws_port;
+        atexit(shutdown_audio);
+        rex_sound_set_sink(rex_audio_srv_push_pcm, NULL);
+        rex_sound_set_enabled(1);
     }
 
     doomgeneric_Create(doom_argc, doom_argv);

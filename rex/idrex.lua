@@ -101,7 +101,8 @@ end
 local run_seq = 0
 local function make_run_dir()
   run_seq = run_seq + 1
-  return string.format("/tmp/idrex_run_%d_%d", os.time(), run_seq)
+  -- Separate Rex clients can launch their first game in the same second.
+  return string.format("/tmp/idrex_run_%d_%d_%08x", os.time(), run_seq, math.random(0, 0x7fffffff))
 end
 
 -- Universal POSIX launcher executed inside the target Rex block so $HOME,
@@ -113,6 +114,46 @@ local launch_script = [[
 bin="$1"; shift
 run_dir="$1"; shift
 wad_arg="$1"; shift
+
+# Register before any compatibility prompts or early failures.
+if [ -n "$run_dir" ]; then
+  # A paired game and log pane share the same lifecycle in both directions.
+  # A telemetry pane uses its own script and never owns the game.
+  mkdir -p "$run_dir" || exit 1
+  log_file="$run_dir/output.log"
+  closed_flag="$run_dir/closed"
+  if [ "$bin" = "__log__" ]; then
+    self_pid_file="$run_dir/log.pid"
+    peer_pid_file="$run_dir/game.pid"
+  else
+    self_pid_file="$run_dir/game.pid"
+    peer_pid_file="$run_dir/log.pid"
+  fi
+
+  child=""
+  cleanup() {
+    trap '' HUP INT TERM
+    : > "$closed_flag" 2>/dev/null || true
+    if [ -n "$child" ]; then
+      kill -TERM "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+    fi
+    if [ -f "$peer_pid_file" ]; then
+      peer_pid="$(cat "$peer_pid_file" 2>/dev/null)"
+      if [ -n "$peer_pid" ]; then kill -TERM "$peer_pid" 2>/dev/null || true; fi
+    fi
+    rm -f "$self_pid_file"
+    if [ ! -f "$peer_pid_file" ]; then
+      rm -f "$log_file" "$closed_flag"
+      rmdir "$run_dir" 2>/dev/null || true
+    fi
+  }
+  trap 'exit 0' HUP INT TERM
+  trap 'cleanup' EXIT
+  [ -f "$closed_flag" ] && exit 0
+  echo $$ > "$self_pid_file" || exit 1
+  [ -f "$closed_flag" ] && exit 0
+fi
 
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/idrex"
 if [ -d "$data_dir" ]; then cd "$data_dir" || exit 1; fi
@@ -170,54 +211,30 @@ fi
 if [ -n "$wad_arg" ]; then set -- "$@" -iwad "$wad_arg"; fi
 if [ -z "$run_dir" ]; then exec "$exe" "$@"; fi
 
-# A paired game and log pane share the same lifecycle in both directions.
-# A telemetry pane uses its own script and never owns the game.
-mkdir -p "$run_dir" || exit 1
-log_file="$run_dir/output.log"
-closed_flag="$run_dir/closed"
 if [ "$bin" = "__log__" ]; then
-  self_pid_file="$run_dir/log.pid"
-  peer_pid_file="$run_dir/game.pid"
-else
-  self_pid_file="$run_dir/game.pid"
-  peer_pid_file="$run_dir/log.pid"
-fi
-
-[ -f "$closed_flag" ] && exit 0
-echo $$ > "$self_pid_file"
-child=""
-cleanup() {
-  trap '' HUP INT TERM
-  : > "$closed_flag" 2>/dev/null || true
-  if [ -n "$child" ]; then
-    kill -TERM "$child" 2>/dev/null || true
-    wait "$child" 2>/dev/null || true
-  fi
-  if [ -f "$peer_pid_file" ]; then
-    peer_pid="$(cat "$peer_pid_file" 2>/dev/null)"
-    if [ -n "$peer_pid" ]; then kill -TERM "$peer_pid" 2>/dev/null || true; fi
-  fi
-  rm -f "$self_pid_file"
-  if [ ! -f "$peer_pid_file" ]; then
-    rm -f "$log_file" "$closed_flag"
-    rmdir "$run_dir" 2>/dev/null || true
-  fi
-}
-trap 'exit 0' HUP INT TERM
-trap 'cleanup' EXIT
-
-if [ "$bin" = "__log__" ]; then
-  touch "$log_file"
+  # The game may already have failed and cleaned up before Rex starts
+  # this pane. Never follow a newly created empty log indefinitely.
+  attempts=0
+  while [ ! -s "$peer_pid_file" ]; do
+    if [ -f "$closed_flag" ] || [ "$attempts" -ge 40 ]; then exit 0; fi
+    attempts=$((attempts + 1))
+    sleep 0.05
+  done
+  touch "$log_file" || exit 1
   tail -n +1 -F "$log_file" &
 else
-  exec 2> "$log_file"
   export IDREX_LOG_FILE="$log_file"
-  "$exe" "$@" < /dev/tty &
+  "$exe" "$@" < /dev/tty 2> "$log_file" &
 fi
 child=$!
 wait "$child"
 rc=$?
 child=""
+# The terminal has been restored and the live log pane may not have
+# read anything yet. Leave the actual diagnostic in the game pane.
+if [ "$bin" != "__log__" ] && [ "$rc" != 0 ]; then
+  tail -n 12 "$log_file" >&2
+fi
 exit "$rc"
 ]]
 
@@ -605,12 +622,14 @@ local function run_idrex_play(ctx, args)
       table.insert(extra, tostring(remote_port))
       table.insert(extra, "--audio-ws-port")
       table.insert(extra, "0")
-    else
-      table.insert(extra, "--audio-open")
     end
-  elseif args.audio_open then
+  end
+  if not native_audio and (args.audio_open or args.audio_auto) then
+    -- Include this explicitly for hosts predating browser-only defaults.
     table.insert(extra, "--audio-open")
-  elseif args.audio then
+    table.insert(extra, "--audio-pcm-port")
+    table.insert(extra, "0")
+  elseif not native_audio and args.audio then
     table.insert(extra, "--audio")
   end
 

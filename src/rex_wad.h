@@ -7,8 +7,11 @@ typedef enum {
     WAD_KIND_PWAD
 } wad_kind_t;
 
+/* Mods may have no maps or contain both naming schemes. */
+enum { WAD_EPISODE = 1, WAD_NUMBERED = 2 };
+
 /* Explicit names take precedence over the shared search path. The caller
- * owns returned paths. map_hint is -1 (unknown), 0 (ExMy), or 1 (MAPxx). */
+ * owns returned paths. map_hint combines the map flags above. */
 char *rex_wad_resolve(const char *name, wad_kind_t *kind, int *map_hint);
 char *rex_wad_find_base(int has_mods, int map_hint);
 
