@@ -88,7 +88,9 @@ class PcmRingProcessor extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const outL = outputs[0][0];
     const outR = outputs[0][1] || outL;
-    const deltaMs = (this.len - this.targetFrames) * 1000 / 22050;
+    // Automatic mode measures the reserve after this output quantum.
+    const renderMs = this.auto ? outL.length * 1000 / sampleRate : 0;
+    const deltaMs = (this.len - this.targetFrames) * 1000 / 22050 - renderMs;
     const correction = Math.max(-0.005, Math.min(0.005, deltaMs / 4000));
     const step = (22050 / sampleRate) * (1 + correction);
     if (!this.playing) {

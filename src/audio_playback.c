@@ -66,8 +66,11 @@ void playback_render(audio_playback_t *p, int16_t *dst, double now_ms) {
         return;
     }
 
-    double step = playback_step(p->buffered_frames * 1000.0 / REX_AUDIO_RATE,
-                                target * 1000.0 / REX_AUDIO_RATE);
+    /* Automatic mode targets the reserve after this callback. Counting
+     * the chunk we are about to submit leaves the next callback 20 ms short. */
+    size_t queued = p->buffered_frames;
+    if (!p->fixed_ms) queued -= REX_AUDIO_CHUNK_FRAMES;
+    double step = playback_step(queued * 1000.0 / REX_AUDIO_RATE, target * 1000.0 / REX_AUDIO_RATE);
     for (size_t i = 0; i < REX_AUDIO_CHUNK_FRAMES; i++) {
         size_t next = p->buffered_frames > 1 ? (p->read_idx + 1) % CAPACITY : p->read_idx;
         for (size_t ch = 0; ch < REX_AUDIO_CHANNELS; ch++) {

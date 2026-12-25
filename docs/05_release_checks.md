@@ -41,7 +41,9 @@ make build/test_core && build/test_core
 node tests/test_player.js
 ```
 
-[The timing fixture](../tests/fixtures/pcm-arrivals.csv) contains four 30-second captures from two Macs running Rex 1.0.1. Each column lists elapsed milliseconds from the first complete PCM chunk, one row per 20 ms chunk. Equal times preserve packets delivered together. The file contains no audio. The first three captures include gaps of 123, 127, and 156 ms. Both players must render them without underruns or discarded frames. The stress capture includes a 348 ms gap, longer than the queue. The tests bound the interruptions and discarded audio, then require a return to a 40 ms target without further losses during 40 seconds of steady delivery.
+[The timing fixture](../tests/fixtures/pcm-arrivals.csv) contains five 30-second captures from two Macs running Rex 1.0.1. Each column lists elapsed milliseconds from the first complete PCM chunk, one row per 20 ms chunk. Equal times preserve packets delivered together. The file contains no audio. The first three captures include gaps of 123, 127, and 156 ms. The final column captures a run where counting the outgoing chunk as reserve caused an underrun. Both players must render all four of these streams without underruns or discarded frames.
+
+The stress capture includes a 348 ms gap, longer than the queue. The tests bound the interruptions and discarded audio, then require a return to a 40 ms target without further losses during 40 seconds of steady delivery.
 
 ## Concurrent native audio
 

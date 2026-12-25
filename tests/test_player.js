@@ -88,7 +88,7 @@ function render() {
 
 async function replayArrivals() {
   const [header, ...lines] = fs.readFileSync("tests/fixtures/pcm-arrivals.csv", "utf8").trim().split("\n");
-  assert.equal(header, "trial_1_ms,trial_2_ms,trial_3_ms,stress_ms");
+  assert.equal(header, "trial_1_ms,trial_2_ms,trial_3_ms,stress_ms,reserve_ms");
   const rows = lines.map(line => line.split(",").map(Number));
   const traces = header.split(",").map((name, i) => ({name, times: rows.map(row => row[i])}));
   traces.push({name: "late start", times: traces[0].times.map(t => Math.max(0, t - 100))});

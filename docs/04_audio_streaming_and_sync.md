@@ -40,7 +40,7 @@ Both receivers start in automatic mode with a **120 ms target**. Six 20 ms packe
 
 The native receiver starts its CoreAudio queue before connecting and reports how long startup took. Starting the device can take longer than the entire jitter buffer. The queue plays silence until enough samples arrive. It stays active during connection retries, so use `--connect-timeout` to bound the wait. Callbacks returning buffers during shutdown do not count as playback underruns. With `--no-output`, the receiver skips device setup entirely.
 
-During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Automatic playback keeps at most 220 ms of audio and discards only the oldest samples above that limit. This lets the queue drain gradually when the target falls. Gaps longer than the available audio can still interrupt playback. Manual mode trims back to the selected target if the queue exceeds it by more than 60 ms.
+During playback, interpolation adjusts consumption by up to 0.5% based on the distance from the target. Automatic mode estimates how much audio will remain after each output callback. This excludes the 20 ms going to CoreAudio or the current browser output block. Automatic playback keeps at most 220 ms of audio and discards only the oldest samples above that limit. This lets the queue drain gradually when the target falls. Gaps longer than the available audio can still interrupt playback. Manual mode trims back to the selected target if the queue exceeds it by more than 60 ms.
 
 The buffer target describes only the receiving queue. Mixing, tunnel traffic, and device scheduling add latency. Reducing video traffic with `--fps 25` can help on a congested link.
 

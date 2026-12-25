@@ -299,7 +299,7 @@ static void test_playback(void) {
 
 /* Real receiver and interpolation with a virtual device clock. Preserve
  * simultaneous arrivals, then append 40 s of evenly spaced packets. */
-enum { CAPTURE_CHUNKS = 1500, CAPTURE_TRIALS = 4 };
+enum { CAPTURE_CHUNKS = 1500, CAPTURE_TRIALS = 5 };
 
 static void replay_audio(const double *times, int phase, int stress) {
     audio_playback_t p = {0};
@@ -349,12 +349,12 @@ static void test_captured_audio(void) {
     CHECK(file != NULL);
     if (!file) return;
     char line[128];
-    CHECK(fgets(line, sizeof(line), file) && !strcmp(line, "trial_1_ms,trial_2_ms,trial_3_ms,stress_ms\n"));
+    CHECK(fgets(line, sizeof(line), file) && !strcmp(line, "trial_1_ms,trial_2_ms,trial_3_ms,stress_ms,reserve_ms\n"));
     double times[CAPTURE_TRIALS][CAPTURE_CHUNKS];
     for (int i = 0; i < CAPTURE_CHUNKS; i++) {
         if (!fgets(line, sizeof(line), file) ||
-            sscanf(line, "%lf,%lf,%lf,%lf", &times[0][i], &times[1][i],
-                   &times[2][i], &times[3][i]) != CAPTURE_TRIALS) {
+            sscanf(line, "%lf,%lf,%lf,%lf,%lf", &times[0][i], &times[1][i],
+                   &times[2][i], &times[3][i], &times[4][i]) != CAPTURE_TRIALS) {
             CHECK(0 && "invalid audio timing fixture");
             fclose(file);
             return;
