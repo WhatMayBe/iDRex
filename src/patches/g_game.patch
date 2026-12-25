@@ -8,7 +8,7 @@
  #include "p_tick.h"
  
  #include "d_main.h"
-@@ -1609,76 +1610,19 @@
+@@ -1609,76 +1610,14 @@
  
  void G_DoSaveGame (void) 
  { 
@@ -78,8 +78,7 @@
 -    remove(savegame_file);
 -    rename(temp_savegame_file, savegame_file);
 -    
-+    int saved = idrex_write_save(P_SaveGameFile(savegameslot), savedescription,
-+                                 vanilla_savegame_limit ? SAVEGAMESIZE : 0);
++    int saved = idrex_write_save(savegameslot, savedescription);
 +
      gameaction = ga_nothing;
      M_StringCopy(savedescription, "", sizeof(savedescription));
@@ -88,10 +87,6 @@
 +    if (saved)
 +    {
 +        players[consoleplayer].message = DEH_String(GGSAVED);
-+    }
-+    else
-+    {
-+        idrex_save_failed(savegameslot);
 +    }
  
      // draw the pattern into the back screen

@@ -51,7 +51,7 @@ Directory aliases are deduplicated. The header identifies each WAD as a base gam
 
 [rex_saves.c](../src/rex_saves.c) computes a content identifier from the length and bytes of each loaded WAD in engine order. It uses the engine's existing SHA-1 implementation for identification. The default path is `$XDG_DATA_HOME/idrex/saves/<id>/`, `$HOME/.local/share/idrex/saves/<id>/`, or `./.savegame/<id>/` when neither home is available. An explicit `--save-dir PATH` bypasses grouping for both read and write access. Legacy slots are never copied automatically.
 
-A [build-time patch](../src/patches/g_game.patch) routes menu saves and quicksaves through `idrex_write_save`. The engine still serializes the original format. Each write gets a unique temporary file beside its destination. Write, size, flush, sync, and close checks all precede a single rename. An error preserves the old slot, refreshes the menu, and shows an in-game dialog. The log includes the path and error. Concurrent successful writes to the same slot still follow last-writer-wins behavior.
+A [build-time patch](../src/patches/g_game.patch) routes menu saves and quicksaves through `idrex_write_save`. The engine streams the original format to disk without the vanilla 176 KiB buffer limit. Each write gets a unique temporary file beside its destination. Write, flush, sync, and close checks all precede a single rename. An error preserves the old slot, refreshes the menu, and shows an in-game dialog. The log includes the path and error. Concurrent successful writes to the same slot still follow last-writer-wins behavior.
 
 ## Build and installation
 

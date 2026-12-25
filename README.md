@@ -54,7 +54,9 @@ idrex -iwad freedoom2.wad -file first.wad "my mod.wad"
 idrex -file episode.wad
 ```
 
-Each base game and ordered set of mods has its own save slots. Moving or renaming identical data keeps the same slots. Changing content or mod order selects another directory under `$XDG_DATA_HOME/idrex/saves/`, or `~/.local/share/idrex/saves/` by default. The startup log prints the selected directory. A failed save displays a message and leaves the previous slot intact. Dismiss the message, check free space and permissions, and try saving again.
+Each base game and ordered set of mods has its own save slots. Moving or renaming identical data keeps the same slots. Changing content or mod order selects another directory under `$XDG_DATA_HOME/idrex/saves/`, or `~/.local/share/idrex/saves/` by default. The startup log prints the selected directory.
+
+iDRex can save large levels that exceed the original game's 176 KiB limit. If a save fails, the previous slot stays intact. Check the in-game message and the log for the affected path and error.
 
 **Existing saves stay in place.** To open old shared slots, select the matching game and mods and pass `--save-dir .savegame` from the original working directory. For games previously started from the palette, use `--save-dir "$HOME/.local/share/idrex/.savegame"` or `rex do idrex save_dir=.savegame`. The override also writes new saves there.
 

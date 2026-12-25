@@ -87,15 +87,22 @@ extern void M_ReadSaveStrings(void);
 extern void M_StartMessage(char *message, void *callback, boolean needs_input);
 extern int quickSaveSlot;
 
-void idrex_save_failed(int slot) {
+static void save_failed(int slot, int error) {
     /* Don't offer to quickload a slot we never created or display the
      * rejected description. Show a dialog even with HUD messages off. */
     if (quickSaveSlot == slot) quickSaveSlot = -1;
     M_ReadSaveStrings();
-    M_StartMessage("SAVE FAILED\nCHECK DISK SPACE AND PERMISSIONS\n\nPRESS A KEY", NULL, false);
+    char *message = "SAVE FAILED\nSEE THE LOG FOR DETAILS\n\nPRESS A KEY";
+    if (error == EFBIG)
+        message = "SAVE FAILED\nFILE SIZE LIMIT REACHED\n\nPRESS A KEY";
+    else if (error == ENOSPC || error == EDQUOT)
+        message = "SAVE FAILED\nNOT ENOUGH DISK SPACE\n\nPRESS A KEY";
+    else if (error == EACCES || error == EPERM || error == EROFS)
+        message = "SAVE FAILED\nCANNOT WRITE TO SAVE DIRECTORY\n\nPRESS A KEY";
+    M_StartMessage(message, NULL, false);
 }
 
-static int write_snapshot(char *description, long limit) {
+static int write_snapshot(char *description) {
     savegame_error = false;
     errno = 0;
     P_WriteSaveGameHeader(description);
@@ -106,16 +113,16 @@ static int write_snapshot(char *description, long limit) {
     P_WriteSaveGameEOF();
 
     if (savegame_error || ferror(save_stream)) return errno ? errno : EIO;
-    long size = ftell(save_stream);
-    if (size < 0) return errno ? errno : EIO;
-    if (limit && size > limit) return EFBIG;
+    /* The serializer streams to disk. Large Freedoom levels need more than
+     * the 176 KiB fixed buffer used by the original game. */
     if (fflush(save_stream) || fsync(fileno(save_stream))) return errno ? errno : EIO;
     return 0;
 }
 
-int idrex_write_save(const char *slot, char *description, long limit) {
+int idrex_write_save(int number, char *description) {
     /* Same directory for atomic rename, unique file for simultaneous games.
      * The old slot stays in place until even the final buffer is on disk. */
+    const char *slot = P_SaveGameFile(number);
     char *tmp = M_StringJoin(slot, ".tmp.XXXXXX", NULL);
     int fd = mkstemp(tmp);
     int error = 0;
@@ -127,7 +134,7 @@ int idrex_write_save(const char *slot, char *description, long limit) {
             error = errno;
             close(fd);
         } else {
-            error = write_snapshot(description, limit);
+            error = write_snapshot(description);
             if (fclose(save_stream) && !error) error = errno ? errno : EIO;
             save_stream = NULL;
         }
@@ -135,6 +142,9 @@ int idrex_write_save(const char *slot, char *description, long limit) {
         if (error) unlink(tmp);
     }
     free(tmp);
-    if (error) fprintf(stderr, "idrex: Save failed for '%s': %s\n", slot, strerror(error));
+    if (error) {
+        fprintf(stderr, "idrex: Save failed for '%s': %s\n", slot, strerror(error));
+        save_failed(number, error);
+    }
     return !error;
 }

@@ -24,17 +24,58 @@ class BundledGameTests(unittest.TestCase):
             self.assertIn(LEAVE, game.output)
             self.assertEqual(game.output.count(b"\033[?2026h"), game.output.count(frame))
 
-    def check_game(self, wad, title, *levels):
+    def require_game(self, wad):
         if not (WADS / wad).is_file():
             if os.environ.get("IDREX_REQUIRE_BUNDLED") == "1":
                 self.fail(f"Missing bundled game {WADS / wad}")
             self.skipTest(f"run make bundled-wads for {wad}")
+
+    @staticmethod
+    def warp(level):
+        return (int(level[1]), int(level[3])) if level.startswith("E") else (int(level[-2:]),)
+
+    def check_game(self, wad, title, *levels):
+        self.require_game(wad)
         with self.subTest(game=wad, screen="title"):
             self.check_launch(wad, title + "\a")
         for level in levels:
             with self.subTest(game=wad, level=level):
-                warp = (1, 1) if level == "E1M1" else (int(level[-2:]),)
-                self.check_launch(wad, f"{level} · 100 HP", "-warp", *warp)
+                self.check_launch(wad, f"{level} · 100 HP", "-warp", *self.warp(level))
+
+    def save_and_reload(self, wad, level):
+        self.require_game(wad)
+        args = [GAME, "-iwad", WADS / wad, "-nosound", "-nogui"]
+        title = f"\033]2;iDRex · {level} · ".encode()
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            with Terminal(home, [*args, "-skill", 3, "-warp", *self.warp(level)]) as game:
+                game.wait(lambda: title in game.output and b" HP" in game.output)
+                game.pump(0.6)
+                game.send(b"\033[12;1:1~\033[12;1:3~")  # F2
+                game.wait(lambda: b"Menu" in game.output)
+                game.send(b"\rs\r")
+                game.wait(lambda: any(home.rglob("doomsav0.dsg")) or
+                          b"Save failed" in game.log.read_bytes())
+                self.assertNotIn(b"Save failed", game.log.read_bytes()[-500:])
+                game.send(b"\x11")
+                self.assertEqual(game.finish(), 0)
+                self.assertIn(LEAVE, game.output)
+            slot, = home.rglob("doomsav0.dsg")
+            with slot.open("rb") as save:
+                self.assertEqual(save.read(2), b"S\0")
+            # Deliberately omit -warp here. Only the saved game can select the map.
+            with Terminal(home, [*args, "-loadgame", 0]) as game:
+                game.wait(lambda: title in game.output and b" HP" in game.output)
+                game.send(b"\x11")
+                self.assertEqual(game.finish(), 0)
+                self.assertIn(LEAVE, game.output)
+            return slot.stat().st_size
+
+    def test_large_freedoom_saves(self):
+        # Both maps exceed the 176 KiB vanilla cap at the start of play.
+        for wad, level in (("freedoom1.wad", "E4M7"), ("freedoom2.wad", "MAP28")):
+            with self.subTest(game=wad, level=level):
+                self.assertGreater(self.save_and_reload(wad, level), 176 * 1024)
 
     def test_doom_shareware(self):
         self.check_game("doom1.wad", "DOOM Shareware", "E1M1")
