@@ -39,6 +39,8 @@ Legacy input lacks releases. A 120 ms timer expires inactive keys, including unm
 
 The first draw publishes initialized game state. The window title uses OSC 2 and checks for changes at most four times per second. [rex_status.c](../src/rex_status.c) sends OSC 7501 at most twice per second unless the state changes. It strips control characters from the message, base64-encodes it, and includes `app=idrex`. The terminal writer orders both updates behind any partial video frame. `--no-status` suppresses both, including the exit message.
 
+With `--audio-pcm-port auto`, the game also publishes a `working` [child record](https://www.superlogical.com/rex/docs/build/program-status) named `pcm.<port>` once at startup. The launcher reads this ID from the new block to connect the receiver. The root record still carries gameplay status.
+
 | Screen | Status | Information |
 | --- | --- | --- |
 | Active level | `working` | Map, health, optional armor and kills, and FPS. Progress is health clamped to 0–100. |

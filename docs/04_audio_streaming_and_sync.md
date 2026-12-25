@@ -44,7 +44,9 @@ The native client retries by default. `--connect-timeout N` limits how long it w
 
 The browser starts a five-second watchdog for complete packets and retries a disconnected socket up to six times, with delays from 250 ms to four seconds. A valid packet clears the retry count. Stop and page exit cancel pending timers, close the socket, and release the audio context. Safari may suspend playback when a tab moves into the background.
 
-The [Rex launcher](../rex/idrex.lua) prefers native audio on supported Mac clients with a receiver and a process launcher. It selects a per-game port and forwards remote sessions. A game-block watcher ties the receiver and forwarder to the game lifetime. The supervisor can restart a failed forwarder three times. Without a watcher it uses `--exit-on-eof`. Other clients use the browser player. If the host predates audio support, the launcher offers to remove all audio options and continue silently.
+The [Rex launcher](../rex/idrex.lua) prefers native audio on supported Mac clients with a receiver and a process launcher. It starts the game with `--audio-pcm-port auto --audio-ws-port 0`. The host binds a free loopback port and announces it in a `pcm.<port>` child record of the game block’s Rex program status. The supervisor reads that record even on servers without process port inspection. Local receivers connect directly. For a remote game, `rex forward open --url-only` allocates a free port on the client. The receiver starts only after Rex reports the bound loopback URL.
+
+A block watcher stops both processes when the game closes. The supervisor retries a failed forward up to three times and connects a fresh receiver to the new local port. Without a session watcher the receiver uses `--exit-on-eof`. Other clients use the browser player. A host that lacks the requested audio options offers to start the game silently.
 
 ## Historical measurements
 

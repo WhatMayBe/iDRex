@@ -12,6 +12,9 @@
  */
 void rex_status_update(int tty_fd, const char *state, int progress_0_to_100, const char *msg_utf8);
 
+/* Identify a dynamically bound native listener in this terminal block. */
+void rex_status_pcm_listener(int port);
+
 /* Force-reset rate limiter state (useful on restart or new screen). */
 void rex_status_reset(void);
 

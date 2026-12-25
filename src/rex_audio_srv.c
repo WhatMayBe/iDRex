@@ -394,7 +394,8 @@ static void *srv_thread_main(void *arg) {
 }
 
 int rex_audio_srv_start(const rex_audio_srv_config_t *cfg) {
-    if (!cfg || g_srv_running || cfg->pcm_port < 0 || cfg->pcm_port > 65535 ||
+    if (!cfg || g_srv_running || cfg->pcm_port < REX_AUDIO_AUTO_PCM_PORT ||
+        cfg->pcm_port > 65535 ||
         cfg->ws_port < 0 || cfg->ws_port > 65535 || cfg->pcm_port == cfg->ws_port) return -1;
     signal(SIGPIPE, SIG_IGN);
 
@@ -407,6 +408,8 @@ int rex_audio_srv_start(const rex_audio_srv_config_t *cfg) {
     g_chunks_sent = 0;
     g_client_drops = 0;
 
+    /* Bind explicit ports first. bind(0) picks and reserves a free port
+     * without racing another launcher or the requested WebSocket port. */
     if (cfg->pcm_port > 0) {
         g_pcm_listen_fd = bind_loopback_listener(cfg->pcm_port, &g_bound_pcm_port);
     }
@@ -415,6 +418,9 @@ int rex_audio_srv_start(const rex_audio_srv_config_t *cfg) {
         if (g_ws_listen_fd < 0 && cfg->allow_ws_fallback) {
             g_ws_listen_fd = bind_loopback_listener(0, &g_bound_ws_port);
         }
+    }
+    if (cfg->pcm_port == REX_AUDIO_AUTO_PCM_PORT) {
+        g_pcm_listen_fd = bind_loopback_listener(0, &g_bound_pcm_port);
     }
     pthread_mutex_unlock(&g_srv_lock);
     if (g_pcm_listen_fd < 0 && g_ws_listen_fd < 0) return -1;

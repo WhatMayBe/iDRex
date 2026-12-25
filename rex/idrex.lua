@@ -173,8 +173,12 @@ fi
 
 if [ "$bin" != "__log__" ]; then
   wants_audio=0
+  auto_pcm=0
+  previous=""
   adaptive=0
   for a do
+    if [ "$previous" = "--audio-pcm-port" ] && [ "$a" = auto ]; then auto_pcm=1; fi
+    previous="$a"
     case "$a" in
       --audio|--audio-open|--audio-pcm-port|--audio-ws-port) wants_audio=1 ;;
       --adaptive) adaptive=1 ;;
@@ -198,11 +202,11 @@ if [ "$bin" != "__log__" ]; then
     esac
   fi
   if [ "$wants_audio" = 1 ]; then
-    case "$help_out" in
-      *--audio*) ;;
+    case "$auto_pcm:$help_out" in
+      0:*--audio*|1:*pcm-auto*) ;;
       *)
         printf '\n[iDRex] This host'\''s idrex binary (%s) is older than the Rex launcher\n' "$exe" > /dev/tty
-        printf '[iDRex] and does not support --audio yet. Run `make update` (or `git pull && make install`)\n' > /dev/tty
+        printf '[iDRex] and does not support the requested audio options. Run `make update` (or `git pull && make install`)\n' > /dev/tty
         printf '[iDRex] on this host to upgrade.\n\n' > /dev/tty
         printf 'Press Enter to launch without audio, or Ctrl+C to cancel... ' > /dev/tty
         read -r _ < /dev/tty || exit 1
@@ -390,19 +394,17 @@ local function focus_new_window(ctx, win)
   pcall(rex.client.queue, "client.tab.goto", { index = tab_index or -1 })
 end
 
-local audio_port_seq = 0
-
 local native_audio_script = [[
 audio_bin="$1"
-local_port="$2"
-remote_server="$3"
-session_id="$4"
-remote_port="$5"
-game_block_id="$6"
+remote_server="$2"
+session_id="$3"
+game_block_id="$4"
 
 rex_bin="rex"
 if ! command -v rex >/dev/null 2>&1; then
-  for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex" /Applications/Rex.app/Contents/MacOS/rex; do
+  for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex" \
+           "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" \
+           /Applications/Rex.app/Contents/MacOS/rex; do
     if [ -x "$p" ]; then rex_bin="$p"; break; fi
   done
 fi
@@ -430,73 +432,120 @@ rex.on("block_closed", function(_, ev)
 end)
 '
 
+# The game reports the bound PCM port as a child of its own status record.
+# Terminal process/port inspection is unavailable on some Rex hosts.
+port_lua='
+local result = rex.block.call("com.superlogical.terminal", "program_status", {})
+for _, r in ipairs(result.records or {}) do
+  if r.app == "idrex" and r.state == "working" and r.id then
+    local port = r.id:match("^pcm%.(%d+)$")
+    if port then return tonumber(port) end
+  end
+end
+'
+
 fwd_pid=""
 audio_pid=""
 watch_pid=""
-cleaned=0
+state=""
+
+stop_child() {
+  [ -n "$1" ] || return 0
+  kill -TERM "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
 
 cleanup() {
-  [ "$cleaned" = "1" ] && return
-  cleaned=1
-  if [ -n "$watch_pid" ]; then
-    kill -TERM "$watch_pid" 2>/dev/null || true
-    wait "$watch_pid" 2>/dev/null || true
-  fi
-  if [ -n "$audio_pid" ]; then
-    kill -TERM "$audio_pid" 2>/dev/null || true
-    wait "$audio_pid" 2>/dev/null || true
-  fi
-  if [ -n "$fwd_pid" ]; then
-    kill -TERM "$fwd_pid" 2>/dev/null || true
-    wait "$fwd_pid" 2>/dev/null || true
+  trap '' HUP INT TERM
+  stop_child "$audio_pid"
+  stop_child "$fwd_pid"
+  stop_child "$watch_pid"
+  if [ -n "$state" ]; then
+    rm -f "$state/url"
+    rmdir "$state"
   fi
 }
 
-trap 'cleanup; exit 0' HUP INT TERM
+trap 'exit 0' HUP INT TERM
 trap 'cleanup' EXIT
 
-start_forward() {
-  if [ -n "$session_id" ]; then
-    "$rex_bin" -S "$remote_server" forward new -s "$session_id" -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
-  else
-    "$rex_bin" -S "$remote_server" forward new -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
-  fi
-  fwd_pid=$!
+watching() {
+  [ -z "$watch_pid" ] || kill -0 "$watch_pid" 2>/dev/null
 }
 
-if [ -n "$remote_server" ]; then start_forward; fi
+valid_port() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$1" -gt 0 ] && [ "$1" -le 65535 ]
+}
 
-# A block watcher owns the lifetime of a reconnecting receiver. On older Rex
-# builds without block IDs, stop on EOF so closing the game still tears down.
-set -- --host 127.0.0.1 --port "$local_port" --connect-timeout 15
-if [ -n "$game_block_id" ] && [ -n "$session_id" ]; then
-  if [ -n "$remote_server" ]; then
-    "$rex_bin" -S "$remote_server" "do" -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
-  else
-    "$rex_bin" "do" -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
-  fi
-  watch_pid=$!
-else
-  set -- "$@" --exit-on-eof
+set -- "$rex_bin"
+if [ -n "$remote_server" ]; then
+  set -- "$@" -S "$remote_server"
+  state=$(mktemp -d "${TMPDIR:-/tmp}/idrex-forward.XXXXXXXX") || exit 1
 fi
-"$audio_bin" "$@" >/dev/null 2>&1 &
-audio_pid=$!
+if [ -n "$session_id" ]; then
+  "$@" "do" -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
+  watch_pid=$!
+fi
+
+# new_window returns before the game finishes starting its audio server.
+attempts=0
+while watching; do
+  port=$("$@" --timeout 2s "do" -s "$session_id" -b "$game_block_id" -e "$port_lua" 2>/dev/null) || port=""
+  if valid_port "$port"; then break; fi
+  attempts=$((attempts + 1))
+  if [ "$attempts" -ge 60 ]; then echo "idrex: no PCM listener in the game block" >&2; exit 1; fi
+  sleep 0.1
+done
+
+start_receiver() {
+  set -- --host 127.0.0.1 --port "$1" --connect-timeout 15
+  if [ -z "$watch_pid" ]; then set -- "$@" --exit-on-eof; fi
+  "$audio_bin" "$@" >/dev/null 2>&1 &
+  audio_pid=$!
+}
 
 retries=0
-while kill -0 "$audio_pid" 2>/dev/null; do
-  if [ -n "$watch_pid" ] && ! kill -0 "$watch_pid" 2>/dev/null; then
-    break
+while watching; do
+  local_port=$port
+  if [ -n "$remote_server" ]; then
+    # Rex binds an ephemeral local port before publishing its URL. Never
+    # attach a receiver to a port from a failed or previous forward.
+    : > "$state/url"
+    "$@" forward open -s "$session_id" --url-only "127.0.0.1:$port" >"$state/url" 2>/dev/null &
+    fwd_pid=$!
+    local_port=""
+    attempts=0
+    while watching && kill -0 "$fwd_pid" 2>/dev/null; do
+      if read -r url < "$state/url"; then
+        case "$url" in
+          http://localhost:*|http://127.0.0.1:*) local_port=${url##*:} ;;
+        esac
+        break
+      fi
+      attempts=$((attempts + 1))
+      if [ "$attempts" -ge 100 ]; then break; fi
+      sleep 0.1
+    done
   fi
-  if [ -n "$fwd_pid" ] && ! kill -0 "$fwd_pid" 2>/dev/null; then
-    wait "$fwd_pid" 2>/dev/null || true
-    fwd_pid=""
-    if [ "$retries" -ge 3 ]; then break; fi
-    retries=$((retries + 1))
-    start_forward
+
+  if watching && valid_port "$local_port" && { [ -z "$fwd_pid" ] || kill -0 "$fwd_pid" 2>/dev/null; }; then
+    start_receiver "$local_port"
+    while watching && kill -0 "$audio_pid" 2>/dev/null; do
+      if [ -n "$fwd_pid" ] && ! kill -0 "$fwd_pid" 2>/dev/null; then break; fi
+      sleep 0.2
+    done
+    if [ -z "$fwd_pid" ] || ! kill -0 "$audio_pid" 2>/dev/null; then break; fi
+    stop_child "$audio_pid"
+    audio_pid=""
   fi
+  stop_child "$fwd_pid"
+  fwd_pid=""
+  if ! watching; then break; fi
+  if [ "$retries" -ge 3 ]; then echo "idrex: audio forwarding failed" >&2; exit 1; fi
+  retries=$((retries + 1))
   sleep 0.2
 done
-cleanup
 exit 0
 ]]
 
@@ -533,14 +582,8 @@ local function find_local_audio_bin()
   return nil
 end
 
-local function alloc_audio_ports(is_remote)
-  audio_port_seq = (audio_port_seq + 1) % 60
-  local remote_port = 19930 + ((os.time() + audio_port_seq) % 60)
-  local local_port = is_remote and (remote_port + 10000) or remote_port
-  return local_port, remote_port
-end
-
-local function start_native_audio_supervisor(audio_bin, local_port, ctx, remote_port, game_block_id)
+local function start_native_audio_supervisor(audio_bin, ctx, game_block_id)
+  if not game_block_id or game_block_id == "" then return false end
   if type(rex.exec) ~= "table" or type(rex.exec.start) ~= "function" then
     return false
   end
@@ -554,11 +597,9 @@ local function start_native_audio_supervisor(audio_bin, local_port, ctx, remote_
   local h = rex.exec.start({
     "/bin/sh", "-c", native_audio_script, "_",
     audio_bin,
-    tostring(local_port),
     (ctx and ctx.server) or "",
     session_id or "",
-    tostring(remote_port),
-    game_block_id or "",
+    game_block_id,
   }, { detach = true })
   return h ~= nil
 end
@@ -636,15 +677,10 @@ local function run_idrex_play(ctx, args)
     local can_start = type(rex.exec) == "table" and type(rex.exec.start) == "function"
     local audio_bin = can_start and is_local_macos_client(ctx) and find_local_audio_bin() or nil
     if audio_bin then
-      local local_port, remote_port = alloc_audio_ports(ctx and ctx.server and ctx.server ~= "")
-      native_audio = {
-        audio_bin   = audio_bin,
-        local_port  = local_port,
-        remote_port = remote_port,
-      }
+      native_audio = audio_bin
       table.insert(extra, "--audio")
       table.insert(extra, "--audio-pcm-port")
-      table.insert(extra, tostring(remote_port))
+      table.insert(extra, "auto")
       table.insert(extra, "--audio-ws-port")
       table.insert(extra, "0")
     end
@@ -687,10 +723,8 @@ local function run_idrex_play(ctx, args)
   if err ~= nil then error(err, 0) end
   if native_audio then
     local started = start_native_audio_supervisor(
-      native_audio.audio_bin,
-      native_audio.local_port,
+      native_audio,
       ctx,
-      native_audio.remote_port,
       win.block_ids and win.block_ids[1] or nil
     )
     if not started then error("Game opened but the native audio receiver could not start.", 0) end

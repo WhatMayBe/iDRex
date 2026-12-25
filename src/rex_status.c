@@ -18,6 +18,17 @@ void rex_status_reset(void) {
     g_has_emitted = 0;
 }
 
+/* A child record keeps the endpoint separate from the player-facing root
+ * status. Rex drops working records when the process leaves the block. */
+void rex_status_pcm_listener(int port) {
+    if (port <= 0 || port > 65535) return;
+    char seq[128];
+    int n = snprintf(seq, sizeof(seq),
+        "\x1b]7501;state=working:app=idrex:id=pcm.%d:title=TmF0aXZlIGF1ZGlv\x1b\\",
+        port);  /* base64 title: Native audio */
+    if (n > 0 && (size_t)n < sizeof(seq)) rex_tty_control(seq, (size_t)n);
+}
+
 void rex_status_update(int tty_fd, const char *state, int progress_0_to_100, const char *msg_utf8) {
     if (tty_fd < 0 || !state || !state[0]) return;
 

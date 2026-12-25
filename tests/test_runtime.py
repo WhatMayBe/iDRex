@@ -223,6 +223,20 @@ class RuntimeTests(unittest.TestCase):
                                  ["--fps", "25", "-file", "one mod.wad", "two.wad",
                                   "-iwad", "freedoom1.wad"])
 
+    def test_host_without_auto_pcm_offers_silent_play(self):
+        stub = self.home / ".local/bin/idrex"
+        stub.parent.mkdir(parents=True)
+        stub.write_text('#!/bin/sh\nif [ "$1" = --rex-help ]; then echo "--audio --adaptive";'
+                        ' else printf "%s\\n" "$@" > "$HOME/argv"; fi\n')
+        stub.chmod(0o755)
+        with self.launch("idrex", "--audio", "--audio-pcm-port", "auto", "--audio-ws-port",
+                         "0", "--adaptive", wad="my game.wad") as game:
+            game.wait(lambda: b"Press Enter" in game.output)
+            game.send(b"\n")
+            self.assertEqual(game.finish(), 0)
+            self.assertEqual((self.home / "argv").read_text().splitlines(),
+                             ["--adaptive", "-iwad", "my game.wad"])
+
     def test_older_benchmark_keeps_requested_fixed_rate(self):
         stub = self.home / ".local/bin/rex_gfx_bench"
         stub.parent.mkdir(parents=True)
@@ -427,6 +441,46 @@ class SaveTests(unittest.TestCase):
                 self.assertNotIn(ENTER, t.output)
                 self.assertIn("--audio-ws-port", t.log.read_text())
 
+    def test_parallel_native_games_own_distinct_listeners(self):
+        second_home = self.home / "second"
+        second_home.mkdir()
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--audio",
+                "--audio-pcm-port", "auto", "--audio-ws-port", "0"]
+        with Terminal(self.home, args) as first, Terminal(second_home, args) as second:
+            ports = []
+            for game in (first, second):
+                game.wait(lambda: b"I_InitGraphics" in game.log.read_bytes())
+                match = re.search(rb"audio=1 \(pcm=(\d+) ws=0\)", game.log.read_bytes())
+                self.assertIsNotNone(match)
+                port = int(match[1])
+                self.assertGreater(port, 0)
+                self.assertNotIn(port, ports)
+                # The supervisor needs the actual port even on servers that
+                # report terminal port inspection as unsupported.
+                announcement = f"\033]7501;state=working:app=idrex:id=pcm.{port}:".encode()
+                game.wait(lambda: announcement in game.output)
+                self.assertEqual(game.output.count(announcement), 1)
+                ports.append(port)
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    pass
+            first.send(b"\x11")
+            self.assertEqual(first.finish(), 0)
+            with socket.create_connection(("127.0.0.1", ports[1]), timeout=1):
+                pass
+            second.send(b"\x11")
+            self.assertEqual(second.finish(), 0)
+
+    def test_explicit_busy_native_port_stays_explicit(self):
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound",
+                    "--audio-pcm-port", held.getsockname()[1], "--audio-ws-port", "0"]
+            with Terminal(self.home, args) as game:
+                self.assertNotEqual(game.finish(), 0)
+                self.assertNotIn(ENTER, game.output)
+                self.assertIn("--audio-pcm-port", game.log.read_text())
+
     def test_native_audio_survives_occupied_web_port(self):
         with socket.socket() as held:
             held.bind(("127.0.0.1", 0))
@@ -522,7 +576,8 @@ class SaveTests(unittest.TestCase):
             self.assertEqual(t.output.count(b"\x1b[?2026h"), t.output.count(b"\x1b[?2026l"))
 
     def test_no_status_suppresses_title_and_status_on_exit(self):
-        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--no-status"]
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--no-status",
+                "--audio-pcm-port", "auto", "--audio-ws-port", "0"]
         with Terminal(self.home, args) as t:
             t.wait(lambda: b"\x1b[?2026h" in t.output)
             t.pump(0.35)

@@ -4,11 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define REX_AUDIO_AUTO_PCM_PORT   (-1)
 #define REX_AUDIO_DEFAULT_PCM_PORT 1993
 #define REX_AUDIO_DEFAULT_WS_PORT  1994
 
 typedef struct {
-    int pcm_port;       /* Raw TCP S16LE stereo PCM listener (0 disables). */
+    int pcm_port;       /* Raw PCM port, 0 to disable, or REX_AUDIO_AUTO_PCM_PORT. */
     int ws_port;        /* HTTP + WebSocket AudioWorklet listener (0 disables). */
     int allow_ws_fallback; /* Use a free port if the implicit browser port is busy. */
 } rex_audio_srv_config_t;

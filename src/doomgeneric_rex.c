@@ -28,7 +28,7 @@
 #include <unistd.h>
 
 #define IDREX_VERSION "0.2.0"
-#define IDREX_FEATURES "pwad,telemetry,audio,list-wads,save-dir,adaptive"
+#define IDREX_FEATURES "pwad,telemetry,audio,pcm-auto,list-wads,save-dir,adaptive"
 
 /* Rex-specific runtime options stripped before forwarding argv to Doom. */
 static int g_target_fps = 35;
@@ -185,8 +185,11 @@ void DG_Init(void) {
     g_rate = video_rate_init(cap, g_use_zlib && !g_use_halfblock, g_start_ms);
 
     rex_tty_size_t sz = rex_tty_get_size();
+    rex_audio_srv_stats_t ast = rex_audio_srv_get_stats();
+    if (g_enable_status && g_audio_pcm_port == REX_AUDIO_AUTO_PCM_PORT) {
+        rex_status_pcm_listener(ast.pcm_port);
+    }
     if (rex_tty_log_enabled()) {
-        rex_audio_srv_stats_t ast = rex_audio_srv_get_stats();
         fprintf(
             stderr,
             "[idrex] init %dx%d mode=%s target_fps=%d status=%d audio=%d (pcm=%d ws=%d) term=%dx%d px=%dx%d\n",
@@ -399,9 +402,10 @@ static void print_usage(const char *prog) {
         stderr,
         "idrex %s (%s)\n"
         "Usage: %s [--fps N] [--adaptive] [--no-zlib] [--halfblock] [--no-status]\n"
-        "       [--audio] [--audio-pcm-port PORT] [--audio-ws-port PORT] [--audio-open]\n"
+        "       [--audio] [--audio-pcm-port PORT|auto] [--audio-ws-port PORT] [--audio-open]\n"
         "       [--save-dir PATH] [--list-wads] [--version] [--rex-help] [doom args...]\n"
         "--adaptive adjusts frame rate and compression up to 35 fps. --fps can lower its ceiling.\n"
+        "--audio-pcm-port auto allocates a free loopback port. A port of 0 disables a listener.\n"
         "Saves are separate per game and mod set. Use --save-dir .savegame for old slots.\n"
         "Run with no flags after `make install` to auto-discover your installed IWAD.\n"
         "Pass `-iwad game.wad` or `-file my_mod.wad` explicitly. PWADs placed in\n"
@@ -451,7 +455,12 @@ int main(int argc, char **argv) {
             if (is_pcm) pcm_explicit = 1;
             else ws_explicit = 1;
             int *port = is_pcm ? &g_audio_pcm_port : &g_audio_ws_port;
-            if (!rex_int_arg(arg, argv[++i], 0, 65535, port)) goto done;
+            const char *value = argv[++i];
+            if (is_pcm && value && !strcmp(value, "auto")) {
+                *port = REX_AUDIO_AUTO_PCM_PORT;
+            } else if (!rex_int_arg(arg, value, 0, 65535, port)) {
+                goto done;
+            }
             g_enable_audio = 1;
         } else if (!strcmp(arg, "--version")) {
             printf("idrex %s (%s)\n", IDREX_VERSION, IDREX_FEATURES);

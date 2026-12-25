@@ -60,7 +60,7 @@ Each base game and ordered set of mods has its own save slots. Moving or renamin
 
 ## Audio (experimental)
 
-**iDRex: Play with Audio…** uses a local `idrex_audio` receiver on supported Mac clients and forwards remote sessions through Rex. Other clients open the browser player. On a client Mac that only has the Lua launcher, run `make idrex_audio` from a checkout and install that binary in `~/.local/bin` to use native audio.
+**iDRex: Play with Audio…** uses a local `idrex_audio` receiver on supported Mac clients and forwards remote sessions through Rex. The launcher asks the game host and Rex to allocate free ports for each session. Other clients open the browser player. On a client Mac that only has the Lua launcher, run `make idrex_audio` from a checkout and install that binary in `~/.local/bin` to use native audio.
 
 ```sh
 # Start the game on the server
@@ -76,7 +76,7 @@ idrex_audio --port 1993 --connect-timeout 15
 idrex --audio-open
 ```
 
-`--audio-open` starts just the browser listener by default. If port 1994 is busy, it opens a free port. An explicit `--audio-ws-port` must be available. `--audio` requests both listeners and keeps either one running if the other port is busy. Set a port to zero to disable that listener.
+`--audio-open` starts just the browser listener by default. If port 1994 is busy, it opens a free port. An explicit `--audio-ws-port` must be available. `--audio` requests both listeners and keeps either one running if the other port is busy. Set a port to zero to disable that listener. Use `--audio-pcm-port auto --audio-ws-port 0` for a native-only session with a free port. The startup log shows the selected port.
 
 Both receivers start with a 60 ms buffer and adjust between 40 and 160 ms. For a fixed target, pass `--buffer-ms 70` to the native client or turn off automatic adjustment in the browser. The native client retries interrupted streams. `--exit-on-eof` stops after an established stream ends. `--connect-timeout` bounds the wait for a complete packet at startup and on reconnection.
 

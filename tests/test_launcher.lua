@@ -99,10 +99,41 @@ local original_open = io.open
 io.open = function(name)
   if name:match("/idrex_audio$") then return { close = function() end } end
 end
-actions.idrex_audio(ctx, {wad = "doom2.wad"})
-assert(supervisor and supervisor[7] == "remote" and supervisor[10] == "game")
-assert(tonumber(supervisor[6]) == tonumber(supervisor[9]) + 10000)
-assert(launched.options.command[10] == supervisor[9])
+-- Separate clients can both make their first request in the same second.
+-- Neither client may pick a numbered port before the game binds its socket.
+local original_time = os.time
+os.time = function() return 1600000000 end
+for i = 1, 2 do
+  dofile("rex/idrex.lua")
+  actions.idrex_audio(ctx, {wad = "doom2.wad"})
+  assert(table.concat(launched.options.command, " ", 8) ==
+         "--audio --audio-pcm-port auto --audio-ws-port 0 --adaptive")
+  assert(supervisor and #supervisor == 8 and supervisor[6] == "remote")
+  assert(supervisor[7] == "session" and supervisor[8] == "game")
+  supervisor = nil
+end
+os.time = original_time
+actions.idrex_audio({}, {wad = "doom2.wad"})
+assert(supervisor and supervisor[6] == "" and supervisor[8] == "game")
+assert(launched.options.command[10] == "auto")
+-- Run the exact Lua query sent by the supervisor. Other records in the
+-- same block (including display text containing numbers) are not endpoints.
+local query = assert(supervisor[3]:match("port_lua='(.-)'"))
+local records = {
+  { app = "idrex", state = "working", msg = "MAP01 · 100 HP · 35 fps" },
+  { app = "other", state = "working", id = "pcm.1111" },
+  { app = "idrex", state = "done", id = "pcm.2222" },
+}
+local function status_query(creator, method)
+  assert(creator == "com.superlogical.terminal" and method == "program_status")
+  return { records = records }
+end
+local find_port = assert(load(query, "port_query", "t", {
+  rex = { block = { call = status_query } }, ipairs = ipairs, tonumber = tonumber,
+}))
+assert(find_port() == nil)
+records[#records + 1] = { app = "idrex", state = "working", id = "pcm.34567" }
+assert(find_port() == 34567)
 supervisor = nil
 rex.exec.start = nil
 actions.idrex_audio(ctx, {wad = "doom2.wad"})
