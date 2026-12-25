@@ -24,10 +24,5 @@ jobs:
       - name: Install macOS test tools
         if: runner.os == 'macOS'
         run: command -v lua || brew install lua
-      - name: Prepare gameplay fixtures
-        run: |
-          node --version
-          lua -v
-          ./scripts/fetch_deps.sh --freedoom-only
-      - name: Build and run the regression suite
-        run: make -j4 test
+      - name: Build and test all five bundled games
+        run: make -j4 release-check

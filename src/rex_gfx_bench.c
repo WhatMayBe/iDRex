@@ -91,8 +91,9 @@ static void render_test_frame(uint32_t *fb, uint32_t frame_num, int box_x, int b
 static void print_usage(const char *prog) {
     fprintf(
         stderr,
-        "Usage: %s [--fps N] [--adaptive] [--no-zlib] [--halfblock] [--burst [SECS]] [--duration SECS]\n",
-        prog
+        "rex_gfx_bench %s\n"
+        "Usage: %s [--version] [--fps N] [--adaptive] [--no-zlib] [--halfblock] [--burst [SECS]] [--duration SECS]\n",
+        IDREX_VERSION, prog
     );
 }
 
@@ -121,6 +122,9 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--duration") == 0) {
             if (!rex_seconds_arg("--duration", argv[++i], &duration_s)) return 1;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            printf("rex_gfx_bench %s\n", IDREX_VERSION);
+            return 0;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;

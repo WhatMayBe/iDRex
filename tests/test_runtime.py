@@ -30,6 +30,14 @@ def key(char):
     return f"\033[{code};1:1u\033[{code};1:3u".encode()
 
 
+def player_loadout(data):
+    # The vanilla player record has ready/pending weapon, 9 ownership
+    # flags, ammo[4], then maxammo[4]. All are little-endian words.
+    ammo = data.index(struct.pack("<4I", 200, 50, 300, 50)) - 4 * 4
+    weapon = ammo - (2 + 9) * 4
+    return struct.unpack_from("<I", data, weapon)[0], struct.unpack_from("<I", data, ammo)[0]
+
+
 class Terminal:
     def __init__(self, home, args, log=True, env=None, *, file_limit=None):
         self.log = home / "session.log" if log else None
@@ -593,11 +601,7 @@ class SaveTests(unittest.TestCase):
         t.send(b"\rs\r")
         t.pump(.6)
         data = next(self.home.rglob("doomsav0.dsg")).read_bytes()
-        # The vanilla player record has ready/pending weapon, 9 ownership
-        # flags, ammo[4], then maxammo[4]. All are little-endian words.
-        ammo = data.index(struct.pack("<4I", 200, 50, 300, 50)) - 4 * 4
-        weapon = ammo - (2 + 9) * 4
-        return struct.unpack_from("<I", data, weapon)[0], struct.unpack_from("<I", data, ammo)[0]
+        return player_loadout(data)
 
     def test_quick_weapon_and_fire_taps_survive_one_read(self):
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters",

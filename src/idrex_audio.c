@@ -218,9 +218,10 @@ static int read_exact(int fd, uint8_t *buf, size_t len, double deadline) {
 static void print_usage(const char *prog) {
     fprintf(
         stderr,
-        "Usage: %s [--host HOST] [--port PORT] [--buffer-ms MS] [--duration SECS]\n"
+        "idrex_audio %s\n"
+        "Usage: %s [--version] [--host HOST] [--port PORT] [--buffer-ms MS] [--duration SECS]\n"
         "       [--exit-on-eof] [--connect-timeout SECS] [--no-output]\n",
-        prog
+        IDREX_VERSION, prog
     );
 }
 
@@ -282,6 +283,9 @@ int main(int argc, char **argv) {
             exit_on_eof = 1;
         } else if (strcmp(argv[i], "--no-output") == 0) {
             no_output = 1;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            printf("idrex_audio %s\n", IDREX_VERSION);
+            return 0;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;

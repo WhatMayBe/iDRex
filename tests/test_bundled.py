@@ -1,4 +1,5 @@
 """Launch real bundled IWADs on disposable terminals with sound disabled."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,12 +24,30 @@ class BundledGameTests(unittest.TestCase):
             self.assertIn(LEAVE, game.output)
             self.assertEqual(game.output.count(b"\033[?2026h"), game.output.count(frame))
 
-    @unittest.skipUnless((WADS / "hacx.wad").is_file(), "run make bundled-wads for Hacx")
+    def check_game(self, wad, title, *levels):
+        if not (WADS / wad).is_file():
+            if os.environ.get("IDREX_REQUIRE_BUNDLED") == "1":
+                self.fail(f"Missing bundled game {WADS / wad}")
+            self.skipTest(f"run make bundled-wads for {wad}")
+        with self.subTest(game=wad, screen="title"):
+            self.check_launch(wad, title + "\a")
+        for level in levels:
+            with self.subTest(game=wad, level=level):
+                warp = (1, 1) if level == "E1M1" else (int(level[-2:]),)
+                self.check_launch(wad, f"{level} · 100 HP", "-warp", *warp)
+
+    def test_doom_shareware(self):
+        self.check_game("doom1.wad", "DOOM Shareware", "E1M1")
+
+    def test_freedoom_phase_1(self):
+        self.check_game("freedoom1.wad", "Freedoom: Phase 1", "E1M1")
+
+    def test_freedoom_phase_2(self):
+        self.check_game("freedoom2.wad", "Freedoom: Phase 2", "MAP01")
+
+    def test_freedm(self):
+        self.check_game("freedm.wad", "FreeDM", "MAP01")
+
     def test_hacx_without_doom_music(self):
         # The title and each level request different, absent Doom II music lumps.
-        for level in (None, 1, 2):
-            with self.subTest(level=level):
-                if level is None:
-                    self.check_launch("hacx.wad", "Hacx")
-                else:
-                    self.check_launch("hacx.wad", f"MAP{level:02} · 100 HP", "-warp", level)
+        self.check_game("hacx.wad", "Hacx", "MAP01", "MAP02")

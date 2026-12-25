@@ -48,7 +48,7 @@ endif
 SRC_OBJS := $(COMMON_OBJS) $(BENCH_OBJ) $(DOOM_REX_OBJ) $(AUDIO_CLIENT_OBJ)
 DEPS := $(SRC_OBJS:.o=.d) $(DOOM_OBJS:.o=.d)
 
-.PHONY: all deps engine bundled-wads install update uninstall clean
+.PHONY: all deps engine bundled-wads install check-install update uninstall clean
 
 all: rex_gfx_bench idrex $(AUDIO_CLIENT_TARGET)
 
@@ -75,6 +75,22 @@ install: all bundled-wads
 	@echo ""
 	@echo "Then search 'iDRex: Play…' in Rex or run 'rex do idrex' (or just 'idrex')."
 
+# Compare files without running anything from the installation being checked.
+check-install: all
+	@failed=0; \
+	check_file() { \
+		if ! cmp -s "$$1" "$$2"; then \
+			echo "[check] Missing or different $$2" >&2; failed=1; \
+		fi; \
+	}; \
+	for binary in idrex rex_gfx_bench $(AUDIO_CLIENT_TARGET); do \
+		check_file "$$binary" "$(BINDIR)/$$binary"; \
+	done; \
+	check_file rex/idrex.lua "$(REX_CONFIG_DIR)/idrex.lua"; \
+	exit $$failed
+	@echo "[check] Installed binaries and launcher match this build"
+	@./idrex --version
+
 update:
 	git pull --ff-only
 	$(MAKE) install
@@ -89,18 +105,37 @@ uninstall:
 	@rmdir "$(DATADIR)/wads" "$(DATADIR)/pwads" "$(DATADIR)" 2>/dev/null || true
 	@echo "[uninstall] Removed binaries and unchanged managed WADs."
 
-rex_gfx_bench: $(COMMON_OBJS) $(BENCH_OBJ)
-	@echo "[link] $@"
-	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
+# Apple's GNU Make 3.81 sees one-second timestamps. Track each linked version
+# separately so even a branch switch within a second rebuilds the entry point
+# and relinks that binary. A partial build must not mark its siblings current.
+BUILD_VERSION := $(shell ./scripts/build_version.sh)
+ifeq ($(BUILD_VERSION),)
+$(error Could not determine the iDRex version)
+endif
 
-idrex: $(COMMON_OBJS) $(DOOM_REX_OBJ) $(DOOM_OBJS)
+.PHONY: FORCE
+FORCE:
+version_change = $(if $(filter $(BUILD_VERSION),$(shell cat "$(OBJDIR)/$(1).version" 2>/dev/null)),,FORCE)
+$(BENCH_OBJ) $(OBJDIR)/src/doomgeneric_rex.o $(AUDIO_CLIENT_OBJ): IDREX_CPPFLAGS += -DIDREX_VERSION='"$(BUILD_VERSION)"'
+
+define link_binary
 	@echo "[link] $@"
-	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(filter %.o,$^) -o $@ $(1)
+	@printf '%s\n' '$(BUILD_VERSION)' > "$(OBJDIR)/$@.version"
+endef
+
+rex_gfx_bench $(BENCH_OBJ): $(call version_change,rex_gfx_bench)
+rex_gfx_bench: $(COMMON_OBJS) $(BENCH_OBJ)
+	$(call link_binary,$(LIBS))
+
+idrex $(OBJDIR)/src/doomgeneric_rex.o: $(call version_change,idrex)
+idrex: $(COMMON_OBJS) $(DOOM_REX_OBJ) $(DOOM_OBJS)
+	$(call link_binary,$(LIBS))
 
 ifeq ($(UNAME_S),Darwin)
+idrex_audio $(AUDIO_CLIENT_OBJ): $(call version_change,idrex_audio)
 idrex_audio: $(AUDIO_CLIENT_OBJ)
-	@echo "[link] $@"
-	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(AUDIO_CLIENT_LIBS)
+	$(call link_binary,$(AUDIO_CLIENT_LIBS))
 endif
 
 # Keep the client editable as HTML and ship it inside the standalone server.
@@ -151,7 +186,7 @@ $(OBJDIR)/src $(OBJDIR)/doom:
 clean:
 	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
 
-.PHONY: test
+.PHONY: test test-bundled release-check
 $(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o \
                      $(OBJDIR)/src/video_rate.o src/frame_pacer.h src/audio_jitter.h src/video_rate.h
 	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
@@ -165,5 +200,16 @@ test: all $(OBJDIR)/test_core $(OBJDIR)/test_audio_server
 	@if command -v node >/dev/null; then node tests/test_player.js; else echo "Skipping browser tests (Node.js unavailable)"; fi
 	@if command -v lua >/dev/null; then lua tests/test_launcher.lua; else echo "Skipping launcher tests (Lua unavailable)"; fi
 	python3 -B -m unittest discover -s tests -v
+
+# Keep ordinary tests usable offline with just Freedoom. Release checks must
+# execute against the whole verified bundle, even with a test WAD override.
+BUNDLE_ENV = IDREX_REQUIRE_BUNDLED=1 IDREX_TEST_WADS="$(CURDIR)/wads"
+test-bundled: idrex bundled-wads
+	$(BUNDLE_ENV) python3 -B -m unittest discover -s tests -p test_bundled.py -v
+
+release-check: bundled-wads
+	@node --version
+	@lua -v
+	$(MAKE) test $(BUNDLE_ENV)
 
 -include $(DEPS)

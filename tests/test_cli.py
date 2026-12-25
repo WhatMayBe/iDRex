@@ -22,6 +22,24 @@ class CommandLineTests(unittest.TestCase):
         return subprocess.run([ROOT / program, *args], cwd=self.home, env=self.env,
                               capture_output=True, text=True, timeout=3, start_new_session=True)
 
+    def test_binaries_identify_the_same_build_without_a_terminal(self):
+        programs = ["idrex", "rex_gfx_bench"]
+        if (ROOT / "idrex_audio").is_file():
+            programs.append("idrex_audio")
+        versions = set()
+        for name in programs:
+            with self.subTest(name=name):
+                result = self.command(name, "--version")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                binary, version, *_ = result.stdout.split()
+                self.assertEqual(binary, name)
+                self.assertRegex(version, r"^\d+\.\d+\.\d+(-[a-z0-9.-]+)?(\+g[0-9a-f]{12,64}(\.dirty)?)?$")
+                flag = "--rex-help" if name == "idrex" else "--help"
+                self.assertIn(f"{name} {version}", self.command(name, flag).stderr)
+                versions.add(version)
+        self.assertEqual(len(versions), 1)
+
     def test_wad_listing_uses_headers_and_real_paths(self):
         games = {
             "mods/Unknown.WaD": "IWAD",

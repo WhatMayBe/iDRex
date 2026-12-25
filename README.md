@@ -92,6 +92,8 @@ make -j4 test
 
 Tests use Python 3.9+, disposable terminals and homes, loopback sockets, and silent audio fixtures. Node.js and Lua enable the browser and launcher tests. Without both Freedoom IWADs the gameplay tests skip. Set `IDREX_TEST_WADS` to reuse a directory containing `freedoom1.wad` and `freedoom2.wad`. Native receiver tests run on macOS with output disabled.
 
+Run `make test-bundled` for title and level checks on all five games. Run `make -j4 release-check` for the complete suite with all five verified WADs, Node.js, and Lua. Use `./idrex --version` to identify the build and `make check-install` to compare the installed binaries and launcher with this checkout. See [release checks](docs/05_release_checks.md) for the remote playtest.
+
 To compare video settings, use `rex do idrex_bench adaptive=true fps=25` for a paced benchmark or `python3 -B tests/measure_video.py --kib 768` to run the same Freedoom scene with fixed and adaptive pacing on a rate-limited terminal. See [video measurements](docs/02_video_rendering.md#measuring-recovery) for details.
 
 [Architecture and subsystem notes](docs/README.md) describe the renderer, keyboard protocol, save layout, and audio paths.

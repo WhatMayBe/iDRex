@@ -21,7 +21,8 @@ class BuildTests(unittest.TestCase):
         self.repo.mkdir()
         for directory in ("scripts", "src", "rex", "web"):
             shutil.copytree(ROOT / directory, self.repo / directory)
-        shutil.copy(ROOT / "Makefile", self.repo)
+        for file in ("Makefile", "VERSION"):
+            shutil.copy(ROOT / file, self.repo)
         self.home = Path(tmp.name) / "empty home"
         self.home.mkdir()
         # Force git to use the exact local source already used for the tests.
@@ -60,6 +61,12 @@ class BuildTests(unittest.TestCase):
         executable = self.home / ".local/bin/idrex"
         data = self.home / ".local/share/idrex"
         self.assertTrue(executable.is_file())
+        self.run_make("check-install")
+        launcher = self.home / ".config/rex/idrex.lua"
+        pristine = launcher.read_bytes()
+        launcher.write_bytes(b"-- stale\n")
+        self.assertIn("idrex.lua", self.run_make("check-install", success=False))
+        launcher.write_bytes(pristine)
         self.assertTrue((self.home / ".config/rex/idrex.lua").is_file())
         self.assertEqual(sorted(p.name for p in (data / "wads").iterdir()), sorted(WADS))
         self.assertNotIn("[cc]", self.run_make("all"))
@@ -71,6 +78,37 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(list((data / "wads").iterdir()), [data / "wads/private.wad"])
         self.assertEqual((data / "wads/private.wad").read_bytes(), b"game")
         self.assertEqual((data / "saves/slot").read_bytes(), b"save")
+
+    def test_version_follows_checkout_and_tracked_edits(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 *args], cwd=self.repo, env=self.env, text=True).strip()
+
+        def version():
+            self.run_make("rex_gfx_bench")
+            return subprocess.check_output([self.repo / "rex_gfx_bench", "--version"],
+                                           env=self.env, text=True).split()[1]
+
+        base = (self.repo / "VERSION").read_text().strip()
+        self.assertEqual(version(), base)  # Source archive
+        self.run_make("idrex")
+        git("init", "-q")
+        git("add", "VERSION")
+        git("commit", "--no-gpg-sign", "-qm", "test: record fixture version")
+        expected = base + "+g" + git("rev-parse", "--short=12", "HEAD")
+        self.assertEqual(version(), expected)
+        self.assertNotIn("[cc]", self.run_make("rex_gfx_bench"))
+        # Updating just the benchmark must not mark the game current.
+        self.run_make("idrex")
+        game = subprocess.check_output([self.repo / "idrex", "--version"], env=self.env, text=True)
+        self.assertEqual(game.split()[1], expected)
+        (self.repo / "VERSION").write_text("1.2.3\n")
+        self.assertEqual(version(), expected.replace(base, "1.2.3") + ".dirty")
+        git("add", "VERSION")
+        self.assertTrue(version().endswith(".dirty"))
+        git("commit", "--no-gpg-sign", "-qm", "test: change fixture version")
+        self.assertEqual(version(), "1.2.3+g" + git("rev-parse", "--short=12", "HEAD"))
 
     def test_install_and_uninstall_respect_local_wad_ownership(self):
         data = self.home / ".local/share/idrex/wads"

@@ -27,7 +27,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define IDREX_VERSION "0.2.0"
 #define IDREX_FEATURES "pwad,telemetry,audio,pcm-auto,list-wads,save-dir,adaptive"
 
 /* Rex-specific runtime options stripped before forwarding argv to Doom. */
@@ -192,7 +191,7 @@ void DG_Init(void) {
     if (rex_tty_log_enabled()) {
         fprintf(
             stderr,
-            "[idrex] init %dx%d mode=%s target_fps=%d status=%d audio=%d (pcm=%d ws=%d) term=%dx%d px=%dx%d\n",
+            "[idrex] init %dx%d mode=%s target_fps=%d status=%d audio=%d (pcm=%d ws=%d) term=%dx%d px=%dx%d version=%s\n",
             DOOMGENERIC_RESX,
             DOOMGENERIC_RESY,
             g_use_halfblock ? "halfblock" : (g_use_zlib ? "kitty+zlib" : "kitty+raw"),
@@ -204,7 +203,8 @@ void DG_Init(void) {
             sz.cols,
             sz.rows,
             sz.xpixel,
-            sz.ypixel
+            sz.ypixel,
+            IDREX_VERSION
         );
     }
 }
