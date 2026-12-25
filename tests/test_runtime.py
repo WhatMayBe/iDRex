@@ -548,12 +548,10 @@ class SaveTests(unittest.TestCase):
 
     def test_missing_mod_does_not_launch_a_different_game(self):
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-file", "absent.wad"]
-        with Terminal(self.home, args, log=False) as t:
-            t.pump(0.65)
-            if t.code is None:
-                t.send(b"\x11")
-            self.assertNotEqual(t.finish(), 0)
-            self.assertIn(b"absent.wad", t.output)
+        with Terminal(self.home, args) as t:
+            self.assertEqual(t.finish(), 1)
+            self.assertIn(b"absent.wad", t.log.read_bytes())
+            self.assertNotIn(ENTER, t.output)
 
     def test_game_status_changes_between_capped_frames(self):
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters",
