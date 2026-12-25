@@ -20,7 +20,7 @@ The game saves the original terminal settings, disables canonical input, echo, s
 | Normal exit | Allow up to 100 ms for pending output, cancel any incomplete command, close synchronized output if necessary, mark program status done when enabled, delete image 1, pop the keyboard flags, disable focus reports, and restore the cursor, screen, and terminal settings. |
 | Signal exit | `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` use a separate best-effort handler with no allocation or drain loop. It restores terminal settings, removes the telemetry link or log, restores the signal default, and raises it again. |
 
-Terminal setup registers an idempotent exit handler. Fatal engine diagnostics are saved before upstream cleanup and printed on the normal screen. The build redirects only the upstream error function definition and the save-directory call site, leaving the checked-out engine untouched.
+Terminal setup registers an idempotent exit handler. Fatal engine diagnostics are saved before upstream cleanup and printed on the normal screen. The build redirects the upstream error function definition and the save-directory call site. The [engine patches](../src/patches) apply to build copies and leave the checked-out engine untouched.
 
 ## Drawing and backpressure
 
@@ -52,6 +52,8 @@ Directory aliases are deduplicated. The header identifies each WAD as a base gam
 [rex_saves.c](../src/rex_saves.c) computes a content identifier from the length and bytes of each loaded WAD in engine order. It uses the engine's existing SHA-1 implementation for identification. The default path is `$XDG_DATA_HOME/idrex/saves/<id>/`, `$HOME/.local/share/idrex/saves/<id>/`, or `./.savegame/<id>/` when neither home is available. An explicit `--save-dir PATH` bypasses grouping for both read and write access. Legacy slots are never copied automatically.
 
 A [build-time patch](../src/patches/g_game.patch) routes menu saves and quicksaves through `idrex_write_save`. The engine streams the original format to disk without the vanilla 176 KiB buffer limit. Each write gets a unique temporary file beside its destination. Write, flush, sync, and close checks all precede a single rename. An error preserves the old slot, refreshes the menu, and shows an in-game dialog. The log includes the path and error. Concurrent successful writes to the same slot still follow last-writer-wins behavior.
+
+The [startup](../src/patches/d_main.patch) and [menu](../src/patches/m_menu.patch) paths pass the entire slot filename to the engine. It copies the path for the next tick because the slot lookup reuses its buffer. Before starting a new level, `idrex_begin_load` checks that the slot is a regular file with room for the header, a final save marker, and a compatible version. A failed startup load exits with a diagnostic after terminal cleanup. A failed menu or quickload at this stage refreshes the slots and leaves the current level running. The engine still handles errors during deserialization.
 
 ## Build and installation
 

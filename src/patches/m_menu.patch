@@ -1,0 +1,46 @@
+--- a/m_menu.c
++++ b/m_menu.c
+@@ -48,6 +48,7 @@
+ #include "m_argv.h"
+ #include "m_controls.h"
+ #include "p_saveg.h"
++#include "rex_saves.h"
+ 
+ #include "s_sound.h"
+ 
+@@ -502,23 +503,16 @@
+ //
+ void M_ReadSaveStrings(void)
+ {
+-    FILE   *handle;
+     int     i;
+-    char    name[256];
+ 
+     for (i = 0;i < load_end;i++)
+     {
+-        M_StringCopy(name, P_SaveGameFile(i), sizeof(name));
+-
+-	handle = fopen(name, "rb");
+-        if (handle == NULL)
++        if (!idrex_read_save_name(i, savegamestrings[i]))
+         {
+             M_StringCopy(savegamestrings[i], EMPTYSTRING, SAVESTRINGSIZE);
+             LoadMenu[i].status = 0;
+             continue;
+         }
+-	fread(&savegamestrings[i], 1, SAVESTRINGSIZE, handle);
+-	fclose(handle);
+ 	LoadMenu[i].status = 1;
+     }
+ }
+@@ -572,9 +566,5 @@
+ void M_LoadSelect(int choice)
+ {
+-    char    name[256];
+-	
+-    M_StringCopy(name, P_SaveGameFile(choice), sizeof(name));
+-
+-    G_LoadGame (name);
++    G_LoadGame(P_SaveGameFile(choice));
+     M_ClearMenus ();
+ }

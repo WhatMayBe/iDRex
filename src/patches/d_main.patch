@@ -1,0 +1,12 @@
+--- a/d_main.c
++++ b/d_main.c
+@@ -1828,8 +1828,7 @@
+ 
+     if (startloadgame >= 0)
+     {
+-        M_StringCopy(file, P_SaveGameFile(startloadgame), sizeof(file));
+-        G_LoadGame(file);
++        G_LoadGame(P_SaveGameFile(startloadgame));
+     }
+ 
+     if (gameaction != ga_loadgame )

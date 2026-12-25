@@ -1,6 +1,6 @@
 #include "rex_saves.h"
 
-#include "doomtype.h"
+#include "doomdef.h"
 #include "i_system.h"
 #include "m_argv.h"
 #include "m_misc.h"
@@ -9,6 +9,7 @@
 #include "w_wad.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,6 +87,68 @@ char *idrex_save_dir(char *iwad) {
 extern void M_ReadSaveStrings(void);
 extern void M_StartMessage(char *message, void *callback, boolean needs_input);
 extern int quickSaveSlot;
+
+/* Check the opened file, including when the slot changes while the menu
+ * is visible. A stray pipe in the save directory must not stall the game. */
+static FILE *open_slot(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat info;
+    if (fstat(fd, &info) == 0) {
+        if (S_ISREG(info.st_mode)) {
+            FILE *file = fdopen(fd, "rb");
+            if (file) return file;
+        } else {
+            errno = S_ISDIR(info.st_mode) ? EISDIR : EINVAL;
+        }
+    }
+    int error = errno;
+    close(fd);
+    errno = error;
+    return NULL;
+}
+
+int idrex_read_save_name(int slot, char *description) {
+    FILE *file = open_slot(P_SaveGameFile(slot));
+    if (!file) return 0;
+    size_t length = fread(description, 1, SAVESTRINGSIZE, file);
+    fclose(file);
+    description[SAVESTRINGSIZE - 1] = '\0';
+    return length == SAVESTRINGSIZE;
+}
+
+int idrex_begin_load(const char *path, int startup) {
+    save_stream = open_slot(path);
+    int error = save_stream ? 0 : errno;
+    if (save_stream) {
+        /* Check the complete header and end marker before the engine changes
+         * any level state. The header contains the name, 16-byte version,
+         * skill/episode/map, player flags, and three bytes of level time. */
+        const long header = SAVESTRINGSIZE + 16 + 3 + MAXPLAYERS + 3;
+        savegame_error = false;
+        if (fseek(save_stream, -1, SEEK_END) == 0 && ftell(save_stream) > header &&
+            P_ReadSaveGameEOF() && fseek(save_stream, 0, SEEK_SET) == 0 &&
+            P_ReadSaveGameHeader() && !savegame_error) {
+            return 1;
+        }
+        fclose(save_stream);
+        save_stream = NULL;
+    }
+
+    const char *reason = error ? strerror(error) : "Incomplete or incompatible save";
+    if (startup) {
+        /* There is no running level to return to. Use the normal terminal
+         * cleanup path, including the diagnostic on the restored screen. */
+        const char *hint = error == ENOENT && !M_CheckParm("--save-dir")
+            ? "\nFor old shared slots, use --save-dir .savegame in the original directory." : "";
+        I_Error("Cannot load '%s': %s%s", path, reason, hint);
+    } else {
+        fprintf(stderr, "idrex: Cannot load '%s': %s\n", path, reason);
+        M_ReadSaveStrings();
+        M_StartMessage("LOAD FAILED\nCHECK THE SLOT AND GAME VERSION\n\nPRESS A KEY", NULL, false);
+    }
+    return 0;
+}
 
 static void save_failed(int slot, int error) {
     /* Don't offer to quickload a slot we never created or display the

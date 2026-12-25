@@ -403,7 +403,7 @@ static void print_usage(const char *prog) {
         "idrex %s (%s)\n"
         "Usage: %s [--fps N] [--adaptive] [--no-zlib] [--halfblock] [--no-status]\n"
         "       [--audio] [--audio-pcm-port PORT|auto] [--audio-ws-port PORT] [--audio-open]\n"
-        "       [--save-dir PATH] [--list-wads] [--version] [--rex-help] [doom args...]\n"
+        "       [--save-dir PATH] [-loadgame SLOT] [--list-wads] [--version] [--rex-help] [doom args...]\n"
         "--adaptive adjusts frame rate and compression up to 35 fps. --fps can lower its ceiling.\n"
         "--audio-pcm-port auto allocates a free loopback port. A port of 0 disables a listener.\n"
         "Saves are separate per game and mod set. Use --save-dir .savegame for old slots.\n"
@@ -432,6 +432,11 @@ int main(int argc, char **argv) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--fps")) {
             if (!rex_int_arg(arg, argv[++i], 1, INT_MAX, &g_target_fps)) goto done;
+        } else if (!strcasecmp(arg, "-loadgame")) {
+            int slot;
+            if (!rex_int_arg(arg, argv[i + 1], 0, INT_MAX, &slot)) goto done;
+            doom_argv[doom_argc++] = argv[i];
+            doom_argv[doom_argc++] = argv[++i];
         } else if (!strcmp(arg, "--save-dir")) {
             if (!argv[i + 1] || !argv[i + 1][0] || argv[i + 1][0] == '-') {
                 fprintf(stderr, "idrex: --save-dir needs a directory\n");

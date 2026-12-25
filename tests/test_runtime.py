@@ -733,10 +733,103 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(temp.read_bytes(), b"another session")
         self.assertEqual(self.titles(), [b"NEW"])
 
+    def load_slot(self, *options, failure=False):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", *options, "-loadgame", 0]
+        with Terminal(self.home, args) as game:
+            if failure:
+                self.assertGreater(game.finish(), 0)  # No signal, even with an empty slot
+            else:
+                game.wait(lambda: "E1M1 · 100 HP".encode() in game.output)
+                game.send(b"\x11")
+                self.assertEqual(game.finish(), 0)
+            self.assertIn(LEAVE, game.output)
+            if failure:
+                message = game.output.split(LEAVE)[-1]
+                self.assertIn(b"Cannot load", message)
+                self.assertIn(b"doomsav0.dsg", message)
+                return message
+
+    def test_missing_and_unreadable_slots_restore_terminal(self):
+        for kind in ("missing", "directory", "pipe", "empty", "short", "wrong version"):
+            with self.subTest(kind=kind):
+                folder = self.home / kind
+                folder.mkdir()
+                slot = folder / "doomsav0.dsg"
+                if kind == "directory":
+                    slot.mkdir()
+                elif kind == "pipe":
+                    os.mkfifo(slot)
+                elif kind == "empty":
+                    slot.touch()
+                elif kind == "short":
+                    slot.write_bytes(b"OLD".ljust(24, b"\0"))
+                elif kind == "wrong version":
+                    slot.write_bytes(b"OLD".ljust(24, b"\0") + b"version 100" + bytes(50) + b"\x1d")
+                self.load_slot("--save-dir", folder, failure=True)
+                self.assertEqual(slot.exists(), kind != "missing")
+
     def test_explicit_legacy_save_directory(self):
         self.save("one", extra=["--save-dir", ".savegame"])
-        self.assertTrue((self.home / ".savegame/doomsav0.dsg").is_file())
+        slot = self.home / ".savegame/doomsav0.dsg"
+        original = slot.read_bytes()
+        # A pre-upgrade command should explain the new location, never guess
+        # which game the old shared slot belongs to.
+        self.assertIn(b"--save-dir", self.load_slot(failure=True))
+        self.load_slot("--save-dir", ".savegame")
+        self.assertTrue(slot.read_bytes() == original)
         self.assertEqual(self.titles(), [b"ONE"])
+
+    def test_long_slot_paths_in_menu_and_command_line(self):
+        for size in (255, 256):
+            # Use relative paths so the boundary is independent of TMPDIR.
+            folder = Path("a" * 120) / ("b" * (size - 120 - len("//doomsav0.dsg")))
+            slot = folder / "doomsav0.dsg"
+            self.assertEqual(len(os.fsencode(slot)), size)
+            extra = ["--save-dir", folder]
+            self.save(sequence=b"\rlong\r", extra=extra)
+            self.assertTrue((self.home / slot).is_file())
+            with self.subTest(size=size, source="command line"):
+                self.load_slot(*extra)
+            with self.subTest(size=size, source="menu"):
+                self.load_from_menu(extra)
+
+    def load_from_menu(self, extra, *, remove=None, failure=False):
+        # Exercise a menu load after a successful startup load as well as
+        # after a fresh warp. Only a failed startup should exit the game.
+        start = ["-loadgame", 0] if remove else ["-warp", 1, 2]
+        level = "E1M1" if remove else "E1M2"
+        playing = f"{level} · 100 HP".encode()
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters", *start, *extra]
+        with Terminal(self.home, args) as game:
+            game.wait(lambda: playing in game.output)
+            game.pump(0.6)
+            game.send(b"\033[13;1:1~\033[13;1:3~")  # F3
+            game.wait(lambda: b"Menu" in game.output)
+            if remove:
+                remove.unlink()
+            game.send(key("\r"))
+            if failure:
+                game.wait(lambda: b"Cannot load" in game.log.read_bytes())
+                game.send(key(" "))  # Acknowledge and continue the current game
+                game.wait(lambda: playing in game.output.split(b"Menu")[-1])
+            else:
+                game.wait(lambda: "E1M1 · 100 HP".encode() in game.output)
+            game.send(b"\x11")
+            self.assertEqual(game.finish(), 0)
+            self.assertIn(LEAVE, game.output)
+
+    def test_slot_removed_while_load_menu_is_open(self):
+        self.save(sequence=b"\rgone\r")
+        self.load_from_menu([], remove=next(self.home.rglob("doomsav0.dsg")), failure=True)
+
+    def test_truncated_save_keeps_current_level(self):
+        self.save(sequence=b"\rshort\r")
+        slot = next(self.home.rglob("doomsav0.dsg"))
+        incomplete = slot.read_bytes()[:-1]
+        slot.write_bytes(incomplete)
+        self.load_slot(failure=True)
+        self.load_from_menu([], failure=True)
+        self.assertTrue(slot.read_bytes() == incomplete)
 
     def test_ordered_mods_and_legacy_saves(self):
         old = self.home / ".savegame"

@@ -8,7 +8,61 @@
  #include "p_tick.h"
  
  #include "d_main.h"
-@@ -1609,76 +1610,14 @@
+@@ -1534,11 +1535,13 @@
+ extern boolean setsizeneeded;
+ void R_ExecuteSetViewSize (void);
+ 
+-char	savename[256];
++static char *savename;
+ 
+ void G_LoadGame (char* name) 
+ { 
+-    M_StringCopy(savename, name, sizeof(savename));
++    // P_SaveGameFile reuses its buffer. Own the full path until the next tick.
++    free(savename);
++    savename = M_StringDuplicate(name);
+     gameaction = ga_loadgame; 
+ } 
+  
+@@ -1551,18 +1554,12 @@
+ 	 
+     gameaction = ga_nothing; 
+ 	 
+-    save_stream = fopen(savename, "rb");
+-
+-    if (save_stream == NULL)
+-    {
+-    	return;
+-    }
+-
+-    savegame_error = false;
+-
+-    if (!P_ReadSaveGameHeader())
+-    {
+-        fclose(save_stream);
++    int loaded = idrex_begin_load(savename, startloadgame >= 0);
++    startloadgame = -1;
++    free(savename);
++    savename = NULL;
++    if (!loaded)
++    {
+         return;
+     }
+ 
+@@ -1579,10 +1576,11 @@
+     P_UnArchiveThinkers (); 
+     P_UnArchiveSpecials (); 
+  
+-    if (!P_ReadSaveGameEOF())
++    if (!P_ReadSaveGameEOF() || savegame_error)
+ 	I_Error ("Bad savegame");
+ 
+     fclose(save_stream);
++    save_stream = NULL;
+     
+     if (setsizeneeded)
+     	R_ExecuteSetViewSize ();
+@@ -1609,76 +1607,14 @@
  
  void G_DoSaveGame (void) 
  { 

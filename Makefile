@@ -164,7 +164,7 @@ $(OBJDIR)/doom/i_system.o: DOOM_FLAGS += -DI_Error=idrex_engine_error
 
 # Patch only the build copy. A revision change that no longer matches must
 # fail the build instead of silently dropping an integration hook.
-PATCHED_OBJS := $(addprefix $(OBJDIR)/doom/,g_game.o i_input.o s_sound.o)
+PATCHED_OBJS := $(addprefix $(OBJDIR)/doom/,d_main.o g_game.o i_input.o m_menu.o s_sound.o)
 $(OBJDIR)/doom/%.c: $(DOOM_DIR)/%.c src/patches/%.patch | $(OBJDIR)/doom
 	patch -s -f -F 0 -r $@.rej -o $@.tmp $< < src/patches/$*.patch
 	mv $@.tmp $@

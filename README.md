@@ -60,6 +60,8 @@ iDRex can save large levels that exceed the original game's 176 KiB limit. If a 
 
 **Existing saves stay in place.** To open old shared slots, select the matching game and mods and pass `--save-dir .savegame` from the original working directory. For games previously started from the palette, use `--save-dir "$HOME/.local/share/idrex/.savegame"` or `rex do idrex save_dir=.savegame`. The override also writes new saves there.
 
+Use `-loadgame 0` to start from the first slot. For example, `idrex -iwad freedoom1.wad --save-dir .savegame -loadgame 0` loads the first shared slot. If the slot is missing or its header is incompatible, startup restores the terminal and reports the path. During play, dismiss the load error to keep playing the current level.
+
 ## Audio (experimental)
 
 **iDRex: Play with Audio…** uses a local `idrex_audio` receiver on supported Mac clients and forwards remote sessions through Rex. The launcher asks the game host and Rex to allocate free ports for each session. Other clients open the browser player. On a client Mac that only has the Lua launcher, run `make idrex_audio` from a checkout and install that binary in `~/.local/bin` to use native audio.

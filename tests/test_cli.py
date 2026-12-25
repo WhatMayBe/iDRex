@@ -84,6 +84,8 @@ class CommandLineTests(unittest.TestCase):
         cases = [
             ("idrex", "--fps"), ("idrex", "--fps", "30fps"),
             ("idrex", "--save-dir"), ("idrex", "-iwad"), ("idrex", "-file", "-warp"),
+            ("idrex", "-loadgame"), ("idrex", "-loadgame", "s"), ("idrex", "-loadgame", "-1"),
+            ("idrex", "-loadgame", "0oops"), ("idrex", "-loadgame", "999999999999"),
             ("idrex", "--audio-pcm-port", "-1"), ("idrex", "--audio-ws-port", "auto"),
             ("idrex", "--audio-pcm-port", "65536"), ("idrex", "--audio-ws-port", "-1"),
             ("idrex", "--audio-open", "--audio-ws-port", "0"),
