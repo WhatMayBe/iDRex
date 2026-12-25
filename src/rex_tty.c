@@ -142,7 +142,7 @@ int rex_tty_init(void) {
      * That keeps the terminal graphics/input stream completely isolated from
      * Doom's own printf()/puts() calls and our stderr diagnostic logs.
      */
-    g_tty_fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+    g_tty_fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (g_tty_fd < 0) {
         fprintf(stderr, "rex_tty: failed to open /dev/tty: %s\n", strerror(errno));
         return -1;

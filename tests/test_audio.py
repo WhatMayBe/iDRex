@@ -1,0 +1,132 @@
+"""A local socket sends silent transport fixtures. No audio device is opened."""
+from http.client import HTTPConnection, parse_headers
+from pathlib import Path
+import select
+import struct
+import socket
+import subprocess
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+RECEIVER = ROOT / "idrex_audio"
+CHUNK = bytes(441 * 2 * 2)
+
+
+@unittest.skipUnless(RECEIVER.is_file(), "native receiver requires macOS")
+class ReceiverTests(unittest.TestCase):
+    def setUp(self):
+        self.server = socket.socket()
+        self.addCleanup(self.server.close)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen()
+        self.server.settimeout(3)
+
+    def connect(self, *flags):
+        proc = subprocess.Popen(
+            [RECEIVER, "--no-output", "--port", str(self.server.getsockname()[1]), *flags],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.cleanup_process, proc)
+        conn, _ = self.server.accept()
+        self.addCleanup(conn.close)
+        return proc, conn
+
+    @staticmethod
+    def cleanup_process(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+
+    def test_duration_interrupts_partial_chunk(self):
+        proc, conn = self.connect("--duration", "0.20")
+        conn.sendall(CHUNK[:7])
+        _, out = proc.communicate(timeout=1.5)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("chunks=0", out)
+
+    def test_timeout_before_first_chunk_is_an_error(self):
+        proc, _ = self.connect("--exit-on-eof", "--connect-timeout", "0.2")
+        _, out = proc.communicate(timeout=1.5)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("timed out", out)
+
+    def test_eof_and_fixed_buffer(self):
+        proc, conn = self.connect("--exit-on-eof", "--buffer-ms", "70")
+        conn.sendall(CHUNK + CHUNK[:20])
+        conn.close()
+        _, out = proc.communicate(timeout=2)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("chunks=1", out)
+        self.assertIn("buffer=70ms", out)
+
+    def test_reconnect_starts_at_a_fresh_chunk(self):
+        proc, first = self.connect("--duration", "1.0", "--connect-timeout", "0.5")
+        first.sendall(CHUNK + CHUNK[:-1])
+        first.close()
+        with self.server.accept()[0] as second:
+            second.sendall(CHUNK + CHUNK[:1])
+            _, out = proc.communicate(timeout=2)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("chunks=2", out)
+        self.assertIn("reconnects=1", out)
+
+    def test_shutdown_interrupts_idle_connection(self):
+        proc, _ = self.connect()
+        time.sleep(0.05)
+        proc.terminate()
+        proc.communicate(timeout=1)
+        self.assertEqual(proc.returncode, 0)
+
+
+class ServerTests(unittest.TestCase):
+    def test_loopback_http_websocket_and_pcm(self):
+        with socket.socket() as a, socket.socket() as b:
+            a.bind(("127.0.0.1", 0))
+            b.bind(("127.0.0.1", 0))
+            pcm, web = a.getsockname(), b.getsockname()
+        with subprocess.Popen(
+                [ROOT / "build/test_audio_server", str(pcm[1]), str(web[1])],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
+            try:
+                self.assertTrue(select.select([server.stdout], [], [], 3)[0])
+                self.assertEqual(server.stdout.readline(), b"ready\n")
+                with socket.create_connection(web, timeout=2) as pending:
+                    # An incomplete request must not delay other clients.
+                    pending.sendall(b"GET / HTTP/1.1\r\n")
+                    http = HTTPConnection(*web, timeout=2)
+                    try:
+                        http.request("GET", "/")
+                        resp = http.getresponse()
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.read(), (ROOT / "web/player.html").read_bytes())
+                    finally:
+                        http.close()
+
+                    with socket.create_connection(pcm, timeout=2) as raw, \
+                            socket.create_connection(web, timeout=2) as ws, \
+                            raw.makefile("rb") as stream, ws.makefile("rb") as frames:
+                        ws.sendall(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                   b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                                   b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+                        self.assertIn(b" 101 ", frames.readline())
+                        headers = parse_headers(frames)
+                        self.assertEqual(headers["Sec-WebSocket-Accept"], "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                        sequence = []
+                        for _ in range(3):
+                            self.assertEqual(stream.read(len(CHUNK)), CHUNK)
+                            self.assertEqual(frames.read(4), b"\x82\x7e" + struct.pack(">H", len(CHUNK) + 8))
+                            sequence.append(struct.unpack("<II", frames.read(8))[0])
+                            self.assertEqual(frames.read(len(CHUNK)), CHUNK)
+                        self.assertEqual(sequence, list(range(sequence[0], sequence[0] + 3)))
+            finally:
+                server.stdin.close()
+                try:
+                    server.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    raise
+            self.assertEqual(server.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

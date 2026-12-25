@@ -216,6 +216,18 @@ if [ "$bin" = "idrex" ]; then
         printf '[iDRex] on this host to upgrade.\n\n' > /dev/tty
         printf 'Press Enter to launch without audio, or Ctrl+C to cancel... ' > /dev/tty
         read -r _ < /dev/tty || exit 1
+        # Rebuild argv in place. Quoted arguments (including mod paths with
+        # spaces) stay intact, and neither port value reaches the old binary.
+        skip=0
+        for a do
+          shift
+          if [ "$skip" = 1 ]; then skip=0; continue; fi
+          case "$a" in
+            --audio|--audio-open) ;;
+            --audio-pcm-port|--audio-ws-port) skip=1 ;;
+            *) set -- "$@" "$a" ;;
+          esac
+        done
         ;;
     esac
   fi
@@ -501,9 +513,11 @@ remote_port="$5"
 game_block_id="$6"
 
 rex_bin="rex"
-for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex" /Applications/Rex.app/Contents/MacOS/rex; do
-  if [ -x "$p" ]; then rex_bin="$p"; break; fi
-done
+if ! command -v rex >/dev/null 2>&1; then
+  for p in /opt/homebrew/bin/rex /usr/local/bin/rex "$HOME/.local/bin/rex" /Applications/Rex.app/Contents/MacOS/rex; do
+    if [ -x "$p" ]; then rex_bin="$p"; break; fi
+  done
+fi
 
 watch_lua='
 local target = rex.args.target
@@ -553,18 +567,20 @@ cleanup() {
 trap 'cleanup; exit 0' HUP INT TERM
 trap 'cleanup' EXIT
 
-if [ -n "$remote_server" ]; then
+start_forward() {
   if [ -n "$session_id" ]; then
     "$rex_bin" -S "$remote_server" forward new -s "$session_id" -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
   else
     "$rex_bin" -S "$remote_server" forward new -L "${local_port}:127.0.0.1:${remote_port}" >/dev/null 2>&1 &
   fi
   fwd_pid=$!
-fi
+}
 
-"$audio_bin" --host 127.0.0.1 --port "$local_port" --buffer-ms 70 --exit-on-eof --connect-timeout 15 >/dev/null 2>&1 &
-audio_pid=$!
+if [ -n "$remote_server" ]; then start_forward; fi
 
+# A block watcher owns the lifetime of a reconnecting receiver. On older Rex
+# builds without block IDs, stop on EOF so closing the game still tears down.
+set -- --host 127.0.0.1 --port "$local_port" --connect-timeout 15
 if [ -n "$game_block_id" ] && [ -n "$session_id" ]; then
   if [ -n "$remote_server" ]; then
     "$rex_bin" -S "$remote_server" do -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
@@ -572,11 +588,23 @@ if [ -n "$game_block_id" ] && [ -n "$session_id" ]; then
     "$rex_bin" do -s "$session_id" -e "$watch_lua" "target=$game_block_id" >/dev/null 2>&1 &
   fi
   watch_pid=$!
+else
+  set -- "$@" --exit-on-eof
 fi
+"$audio_bin" "$@" >/dev/null 2>&1 &
+audio_pid=$!
 
+retries=0
 while kill -0 "$audio_pid" 2>/dev/null; do
   if [ -n "$watch_pid" ] && ! kill -0 "$watch_pid" 2>/dev/null; then
     break
+  fi
+  if [ -n "$fwd_pid" ] && ! kill -0 "$fwd_pid" 2>/dev/null; then
+    wait "$fwd_pid" 2>/dev/null || true
+    fwd_pid=""
+    if [ "$retries" -ge 3 ]; then break; fi
+    retries=$((retries + 1))
+    start_forward
   fi
   sleep 0.2
 done
@@ -755,9 +783,10 @@ local function run_idrex_play(ctx, args)
 
   local native_audio = nil
   if args.audio_auto then
-    local audio_bin = is_local_macos_client(ctx) and find_local_audio_bin() or nil
+    local can_start = type(rex.exec) == "table" and type(rex.exec.start) == "function"
+    local audio_bin = can_start and is_local_macos_client(ctx) and find_local_audio_bin() or nil
     if audio_bin then
-      local local_port, remote_port = alloc_audio_ports(ctx ~= nil and ctx.server ~= nil)
+      local local_port, remote_port = alloc_audio_ports(ctx and ctx.server and ctx.server ~= "")
       native_audio = {
         audio_bin   = audio_bin,
         local_port  = local_port,

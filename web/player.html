@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iDRex Audio</title>
+<style>
+body { font: 15px/1.4 system-ui, sans-serif; background: #111318; color: #e6eaf0; margin: 0; padding: 24px; max-width: 520px }
+h1 { font-size: 20px; margin: 0 0 12px }
+button { font: inherit; font-weight: 600; padding: 10px 18px; border: 0; border-radius: 8px; background: #bd392d; color: white; cursor: pointer }
+button:disabled { background: #3a404d; cursor: default }
+.row { margin: 14px 0; display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+label { min-width: 110px; color: #b4bdca }
+input[type=range] { flex: 1 }
+pre { font: 12px/1.5 ui-monospace, monospace; background: #181b22; border: 1px solid #282e3a; border-radius: 8px; padding: 12px; white-space: pre-wrap }
+</style>
+</head>
+<body>
+<h1>iDRex Audio</h1>
+<div class="row">
+  <button id="start">Start Audio</button>
+  <span id="status" role="status">Idle</span>
+</div>
+<div class="row">
+  <label><input id="auto" type="checkbox" checked> Adjust buffer automatically</label>
+</div>
+<div class="row">
+  <label for="buf">Buffer <span id="bufval">60</span> ms</label>
+  <input id="buf" type="range" min="40" max="160" value="60" disabled>
+</div>
+<div class="row">
+  <label for="vol">Volume <span id="volval">80</span>%</label>
+  <input id="vol" type="range" min="0" max="100" value="80">
+</div>
+<pre id="stats">Waiting to start…</pre>
+<script>
+const WORKLET_SRC = `
+class PcmRingProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 16384;
+    this.L = new Float32Array(this.cap);
+    this.R = new Float32Array(this.cap);
+    this.r = 0; this.w = 0; this.len = 0;
+    this.frac = 0;
+    this.playing = false;
+    this.targetFrames = Math.round(22050 * 0.060);
+    this.gain = 0.8;
+    this.underruns = 0; this.overruns = 0;
+    this.reportCtr = 0;
+    this.port.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'reset') {
+        this.r = this.w = this.len = this.frac = 0;
+        this.playing = false;
+      } else if (m.type === 'cfg') {
+        this.targetFrames = Math.round(22050 * m.bufMs / 1000);
+        this.gain = m.gain;
+      } else if (m.type === 'pcm') {
+        const s = new Int16Array(m.buf);
+        const frames = s.length >> 1;
+        for (let i = 0; i < frames; i++) {
+          this.L[this.w] = s[i * 2] / 32768;
+          this.R[this.w] = s[i * 2 + 1] / 32768;
+          this.w = (this.w + 1) % this.cap;
+          if (this.len < this.cap) { this.len++; }
+          else { this.r = (this.r + 1) % this.cap; this.overruns++; }
+        }
+        const maxFrames = this.targetFrames + Math.round(22050 * 0.060);
+        if (this.len > maxFrames) {
+          const drop = this.len - this.targetFrames;
+          this.r = (this.r + drop) % this.cap;
+          this.len -= drop;
+          this.overruns += drop;
+        }
+      }
+    };
+  }
+  process(inputs, outputs) {
+    const outL = outputs[0][0];
+    const outR = outputs[0][1] || outL;
+    const deltaMs = (this.len - this.targetFrames) * 1000 / 22050;
+    const correction = Math.max(-0.005, Math.min(0.005, deltaMs / 4000));
+    const step = (22050 / sampleRate) * (1 + correction);
+    if (!this.playing) {
+      if (this.len >= this.targetFrames) this.playing = true;
+      else { outL.fill(0); outR.fill(0); return true; }
+    }
+    for (let i = 0; i < outL.length; i++) {
+      if (this.len < 2) {
+        this.playing = false;
+        this.underruns++;
+        outL.fill(0, i); outR.fill(0, i);
+        break;
+      }
+      const r0 = this.r;
+      const r1 = (r0 + 1) % this.cap;
+      const f = this.frac;
+      outL[i] = (this.L[r0] + (this.L[r1] - this.L[r0]) * f) * this.gain;
+      outR[i] = (this.R[r0] + (this.R[r1] - this.R[r0]) * f) * this.gain;
+      this.frac += step;
+      while (this.frac >= 1.0 && this.len > 0) {
+        this.frac -= 1.0;
+        this.r = (this.r + 1) % this.cap;
+        this.len--;
+      }
+    }
+    if (++this.reportCtr >= 40) {
+      this.reportCtr = 0;
+      this.port.postMessage({ bufMs: (this.len / 22050) * 1000, underruns: this.underruns, overruns: this.overruns });
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-ring', PcmRingProcessor);
+`;
+const byId = id => document.getElementById(id);
+const start = byId('start'), statusEl = byId('status'), stats = byId('stats');
+const buf = byId('buf'), vol = byId('vol'), auto = byId('auto');
+let ctx, node, socket, retryTimer, idleTimer;
+let retries = 0, calm = 0, target = 60;
+let wStats = { bufMs: 0, underruns: 0, overruns: 0 };
+
+function configure() {
+  buf.disabled = auto.checked;
+  if (auto.checked) buf.value = target;
+  byId('bufval').textContent = buf.value;
+  byId('volval').textContent = vol.value;
+  node?.port.postMessage({ type: 'cfg', bufMs: +buf.value, gain: +vol.value / 100 });
+}
+buf.oninput = vol.oninput = auto.onchange = configure;
+
+// Same bounds and hysteresis as audio_jitter.h, measured at this client.
+function adapt(p95, underrun) {
+  if (!auto.checked) return;
+  const wanted = Math.min(160, 40 + 20 * Math.floor(p95 / 10));
+  if (underrun || wanted >= target) {
+    target = Math.min(160, Math.max(wanted, target + (underrun ? 20 : 0)));
+    calm = 0;
+  } else if (++calm >= 4) {
+    target -= 20;
+    calm = 0;
+  }
+  configure();
+}
+
+function stop(message) {
+  clearTimeout(retryTimer);
+  clearTimeout(idleTimer);
+  if (socket) {
+    socket.onclose = socket.onmessage = null;
+    socket.close();
+  }
+  node?.disconnect();
+  ctx?.close();
+  socket = node = ctx = null;
+  start.disabled = false;
+  start.textContent = 'Start Audio';
+  statusEl.textContent = message;
+}
+
+function connect() {
+  let lastTs = null, lastSeq = null, gaps = 0, jitter = [];
+  let previousUnderruns = wStats.underruns;
+  let bytes = 0, packets = 0, since = performance.now();
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  statusEl.textContent = retries ? 'Reconnecting…' : 'Connecting…';
+  const ws = new WebSocket(scheme + '://' + location.host + '/ws');
+  socket = ws;
+  ws.binaryType = 'arraybuffer';
+  // A dead tunnel can leave the closing handshake pending. Start retries
+  // on our own deadline, and ignore late events from the previous socket.
+  const disconnected = () => {
+    if (socket !== ws) return;
+    socket = null;
+    ws.onclose = ws.onmessage = null;
+    ws.close();
+    clearTimeout(idleTimer);
+    node.port.postMessage({ type: 'reset' });
+    if (++retries > 6) return stop('Disconnected. Start audio to retry.');
+    statusEl.textContent = 'Reconnecting…';
+    retryTimer = setTimeout(connect, Math.min(4000, 250 * 2 ** (retries - 1)));
+  };
+  const watchdog = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(disconnected, 5000);
+  };
+  watchdog();
+  ws.onclose = disconnected;
+  ws.onmessage = e => {
+    if (!(e.data instanceof ArrayBuffer) || e.data.byteLength !== 8 + 441 * 4) return;
+    watchdog();
+    if (lastTs === null) {
+      retries = calm = 0;
+      statusEl.textContent = 'Connected (' + ctx.sampleRate + ' Hz)';
+      since = performance.now();
+    }
+    const now = performance.now();
+    if (lastTs !== null) jitter.push(Math.abs(now - lastTs - 20));
+    lastTs = now;
+    const seq = new DataView(e.data).getUint32(0, true);
+    if (lastSeq !== null) gaps += (seq - lastSeq - 1) >>> 0;
+    lastSeq = seq;
+    const pcm = e.data.slice(8);
+    bytes += e.data.byteLength;
+    packets++;
+    node.port.postMessage({ type: 'pcm', buf: pcm }, [pcm]);
+    if (jitter.length >= 50) {
+      const dt = Math.max(0.001, (now - since) / 1000);
+      jitter.sort((a, b) => a - b);
+      const p95 = jitter[Math.floor((jitter.length - 1) * 0.95)];
+      adapt(p95, wStats.underruns > previousUnderruns);
+      previousUnderruns = wStats.underruns;
+      stats.textContent = [
+        'Buffer ' + wStats.bufMs.toFixed(1) + ' ms',
+        'Rate ' + (packets / dt).toFixed(1) + ' packets/s (' + (bytes / dt / 1024).toFixed(1) + ' KiB/s)',
+        'Jitter p95 ' + p95.toFixed(1) + ' ms',
+        'Gaps ' + gaps + '  Underruns ' + wStats.underruns + '  Overruns ' + wStats.overruns
+      ].join('\n');
+      jitter = [];
+      bytes = packets = 0;
+      since = now;
+    }
+  };
+}
+
+start.onclick = async () => {
+  if (ctx) return stop('Stopped');
+  start.disabled = true;
+  try {
+    const current = new (window.AudioContext || window.webkitAudioContext)();
+    ctx = current;
+    await current.resume();
+    if (ctx !== current) return;
+    if (!ctx.audioWorklet) throw new Error('AudioWorklet requires HTTPS or localhost.');
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+    try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    if (ctx !== current) return;
+    wStats = { bufMs: 0, underruns: 0, overruns: 0 };
+    node = new AudioWorkletNode(ctx, 'pcm-ring', { outputChannelCount: [2] });
+    node.port.onmessage = e => { wStats = e.data; };
+    node.connect(ctx.destination);
+    retries = calm = 0;
+    target = 60;
+    configure();
+    start.textContent = 'Stop Audio';
+    start.disabled = false;
+    connect();
+  } catch (err) {
+    stop(err.message);
+  }
+};
+window.addEventListener('pagehide', () => stop('Stopped'));
+</script>
+</body>
+</html>

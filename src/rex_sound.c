@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,7 @@ typedef struct {
 static int g_enabled = 0;
 static int g_initialized = 0;
 static int g_use_sfx_prefix = 1;
-static int g_stop_thread = 0;
+static _Atomic int g_stop_thread;
 
 static pthread_t g_mixer_thread;
 static int g_thread_running = 0;
@@ -271,6 +272,8 @@ void I_InitSound(boolean use_sfx_prefix) {
     if (pthread_create(&g_mixer_thread, NULL, mixer_thread_main, NULL) == 0) {
         g_thread_running = 1;
         g_initialized = 1;
+    } else {
+        fprintf(stderr, "idrex: could not start the audio mixer\n");
     }
 }
 

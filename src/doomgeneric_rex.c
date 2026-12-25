@@ -2,6 +2,7 @@
 #include "doomstat.h"
 #include "frame_pacer.h"
 #include "i_system.h"
+#include "i_sound.h"
 #include "kitty_gfx.h"
 #include "kitty_input.h"
 #include "rex_audio_srv.h"
@@ -12,6 +13,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define IDREX_VERSION "0.2.0"
@@ -601,22 +604,31 @@ static char *dup_str(const char *s) {
     return copy;
 }
 
-static void spawn_rex_open_player(int ws_port) {
+static void shutdown_audio(void) {
+    I_ShutdownSound();
+    rex_sound_set_sink(NULL, NULL);
+    rex_audio_srv_stop();
+}
+
+/* The server and mixer can already be running. Avoid doing setup in the
+ * child of a multithreaded fork, and reap the helper without blocking ticks. */
+static pid_t spawn_rex_open_player(int ws_port) {
+    extern char **environ;
     char url[64];
     snprintf(url, sizeof(url), "http://127.0.0.1:%d", ws_port);
-    pid_t pid = fork();
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        char *args[] = {"rex", "open", url, NULL};
-        execvp("rex", args);
-        _exit(127);
+    char *args[] = {"rex", "open", url, NULL};
+    posix_spawn_file_actions_t actions;
+    pid_t pid = -1;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (!err) {
+        err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDWR, 0);
+        if (!err) err = posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO);
+        if (!err) err = posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO);
+        if (!err) err = posix_spawnp(&pid, "rex", &actions, NULL, args, environ);
+        posix_spawn_file_actions_destroy(&actions);
     }
+    if (err) fprintf(stderr, "idrex: cannot open %s with Rex: %s\n", url, strerror(err));
+    return err ? -1 : pid;
 }
 
 static void print_usage(const char *prog) {
@@ -764,13 +776,11 @@ int main(int argc, char **argv) {
             .ws_port = g_audio_ws_port,
         };
         if (rex_audio_srv_start(&acfg) == 0) {
+            atexit(shutdown_audio);
             rex_sound_set_sink(rex_audio_srv_push_pcm, NULL);
             rex_sound_set_enabled(1);
-            if (g_audio_open && g_audio_ws_port > 0) {
-                rex_audio_srv_stats_t ast = rex_audio_srv_get_stats();
-                if (ast.ws_port > 0) spawn_rex_open_player(ast.ws_port);
-            }
         } else {
+            g_enable_audio = 0;
             fprintf(stderr, "idrex: warning: failed to bind audio server (pcm=%d ws=%d)\n",
                     g_audio_pcm_port, g_audio_ws_port);
         }
@@ -778,14 +788,21 @@ int main(int argc, char **argv) {
 
     doomgeneric_Create(doom_argc, doom_argv);
 
+    pid_t opener = g_enable_audio && g_audio_open && g_audio_ws_port > 0
+        ? spawn_rex_open_player(g_audio_ws_port) : -1;
     while (!kitty_input_quit_requested()) {
+        if (opener > 0) {
+            int status;
+            if (waitpid(opener, &status, WNOHANG) == opener) {
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    fprintf(stderr, "idrex: rex open failed for audio port %d\n", g_audio_ws_port);
+                }
+                opener = -1;
+            }
+        }
         doomgeneric_Tick();
     }
 
-    if (g_enable_audio) {
-        rex_sound_set_sink(NULL, NULL);
-        rex_audio_srv_stop();
-    }
     kitty_gfx_destroy(g_gfx);
     g_gfx = NULL;
     rex_tty_shutdown();

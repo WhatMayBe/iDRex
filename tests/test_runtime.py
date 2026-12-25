@@ -8,6 +8,7 @@ import pty
 import re
 import select
 import signal
+import socket
 import struct
 import tempfile
 import termios
@@ -109,6 +110,26 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
 
+    def test_older_host_launches_without_audio_flags(self):
+        lua = (ROOT / "rex/idrex.lua").read_text()
+        launch = re.search(r"local launch_script = \[\[(.*?)\]\]", lua, re.S)[1]
+        stub = self.home / ".local/bin/idrex"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("#!/bin/sh\nif [ \"$1\" = --rex-help ]; then echo 'old help';"
+                        " else printf '%s\\n' \"$@\" > \"$HOME/argv\"; fi\n")
+        stub.chmod(0o755)
+        for flags in (["--audio", "--audio-pcm-port", "19930", "--audio-ws-port", "0"],
+                      ["--audio-open"]):
+            args = ["/bin/sh", "-c", launch, "_", "idrex", "", "freedoom1.wad",
+                    "--fps", "25", *flags, "-file", "one mod.wad", "two.wad"]
+            with self.subTest(flags=flags), Terminal(self.home, args) as t:
+                t.wait(lambda: b"Press Enter" in t.output)
+                t.send(b"\n")
+                self.assertEqual(t.finish(), 0)
+                self.assertEqual((self.home / "argv").read_text().splitlines(),
+                                 ["--fps", "25", "-file", "one mod.wad", "two.wad",
+                                  "-iwad", "freedoom1.wad"])
+
     def test_missing_iwad_visible_after_terminal_restore(self):
         with Terminal(self.home, [GAME, "-iwad", "missing.wad", "-nogui"], log=False) as t:
             self.assertNotEqual(t.finish(), 0)
@@ -185,6 +206,22 @@ class SaveTests(unittest.TestCase):
     def titles(self):
         return sorted(p.read_bytes()[:24].split(b"\0")[0]
                       for p in self.home.rglob("doomsav0.dsg"))
+
+    def test_browser_launch_uses_selected_loopback_port(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        stub = self.home / "rex"
+        stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/open-args\"\n")
+        stub.chmod(0o755)
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--audio-open",
+                "--audio-pcm-port", "0", "--audio-ws-port", str(port)]
+        with Terminal(self.home, args, env={"PATH": str(self.home)}) as t:
+            result = self.home / "open-args"
+            t.wait(lambda: result.exists() and result.stat().st_size)
+            self.assertEqual(result.read_text().splitlines(), ["open", f"http://127.0.0.1:{port}"])
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
 
     def test_save_names_preserve_action_keys_and_spaces(self):
         self.save("save 1")

@@ -12,6 +12,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,162 +91,8 @@ static void sha1_digest(const uint8_t *msg, size_t len, uint8_t out[20]) {
  * -------------------------------------------------------------------------- */
 
 static const char k_player_html[] =
-    "<!doctype html>\n"
-    "<html lang=\"en\"><head><meta charset=\"utf-8\">"
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-    "<title>iDRex Audio</title>"
-    "<style>"
-    "body{font:15px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;"
-    "background:#111318;color:#e6eaf0;margin:0;padding:24px;max-width:520px}"
-    "h1{font-size:20px;margin:0 0 12px}button{font:inherit;font-weight:600;"
-    "padding:10px 18px;border-radius:8px;border:0;background:#e04f3e;color:#fff;"
-    "cursor:pointer}button:disabled{background:#3a404d;cursor:default}"
-    ".row{margin:14px 0;display:flex;align-items:center;gap:12px}"
-    "label{min-width:110px;color:#9aa4b2}input[type=range]{flex:1}"
-    ".stats{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;"
-    "background:#181b22;border:1px solid #282e3a;border-radius:8px;padding:12px;"
-    "white-space:pre}</style></head><body>"
-    "<h1>iDRex Audio</h1>"
-    "<div class=\"row\"><button id=\"start\">Start Audio</button>"
-    "<span id=\"status\">Idle</span></div>"
-    "<div class=\"row\"><label>Jitter buf <span id=\"bufval\">70</span>ms</label>"
-    "<input id=\"buf\" type=\"range\" min=\"40\" max=\"160\" value=\"70\"></div>"
-    "<div class=\"row\"><label>Volume <span id=\"volval\">80</span>%</label>"
-    "<input id=\"vol\" type=\"range\" min=\"0\" max=\"100\" value=\"80\"></div>"
-    "<div id=\"stats\" class=\"stats\">waiting to start...</div>"
-    "<script>\n"
-    "const SRC_RATE = 22050;\n"
-    "const WORKLET_SRC = `\n"
-    "class PcmRingProcessor extends AudioWorkletProcessor {\n"
-    "  constructor() {\n"
-    "    super();\n"
-    "    this.cap = 16384;\n"
-    "    this.L = new Float32Array(this.cap);\n"
-    "    this.R = new Float32Array(this.cap);\n"
-    "    this.r = 0; this.w = 0; this.len = 0;\n"
-    "    this.frac = 0;\n"
-    "    this.playing = false;\n"
-    "    this.targetFrames = Math.round(22050 * 0.070);\n"
-    "    this.gain = 0.8;\n"
-    "    this.underruns = 0; this.overruns = 0;\n"
-    "    this.reportCtr = 0;\n"
-    "    this.port.onmessage = (e) => {\n"
-    "      const m = e.data;\n"
-    "      if (m.type === 'cfg') {\n"
-    "        this.targetFrames = Math.round(22050 * m.bufMs / 1000);\n"
-    "        this.gain = m.gain;\n"
-    "      } else if (m.type === 'pcm') {\n"
-    "        const s = new Int16Array(m.buf);\n"
-    "        const frames = s.length >> 1;\n"
-    "        for (let i = 0; i < frames; i++) {\n"
-    "          this.L[this.w] = s[i * 2] / 32768;\n"
-    "          this.R[this.w] = s[i * 2 + 1] / 32768;\n"
-    "          this.w = (this.w + 1) % this.cap;\n"
-    "          if (this.len < this.cap) { this.len++; }\n"
-    "          else { this.r = (this.r + 1) % this.cap; this.overruns++; }\n"
-    "        }\n"
-    "        const maxFrames = this.targetFrames + Math.round(22050 * 0.060);\n"
-    "        if (this.len > maxFrames) {\n"
-    "          const drop = this.len - this.targetFrames;\n"
-    "          this.r = (this.r + drop) % this.cap;\n"
-    "          this.len -= drop;\n"
-    "          this.overruns += drop;\n"
-    "        }\n"
-    "      }\n"
-    "    };\n"
-    "  }\n"
-    "  process(inputs, outputs) {\n"
-    "    const outL = outputs[0][0];\n"
-    "    const outR = outputs[0][1] || outL;\n"
-    "    const step = 22050 / sampleRate;\n"
-    "    if (!this.playing) {\n"
-    "      if (this.len >= this.targetFrames) this.playing = true;\n"
-    "      else { outL.fill(0); outR.fill(0); return true; }\n"
-    "    }\n"
-    "    for (let i = 0; i < outL.length; i++) {\n"
-    "      if (this.len < 2) {\n"
-    "        this.playing = false;\n"
-    "        this.underruns++;\n"
-    "        outL.fill(0, i); outR.fill(0, i);\n"
-    "        break;\n"
-    "      }\n"
-    "      const r0 = this.r;\n"
-    "      const r1 = (r0 + 1) % this.cap;\n"
-    "      const f = this.frac;\n"
-    "      outL[i] = (this.L[r0] + (this.L[r1] - this.L[r0]) * f) * this.gain;\n"
-    "      outR[i] = (this.R[r0] + (this.R[r1] - this.R[r0]) * f) * this.gain;\n"
-    "      this.frac += step;\n"
-    "      while (this.frac >= 1.0 && this.len > 0) {\n"
-    "        this.frac -= 1.0;\n"
-    "        this.r = (this.r + 1) % this.cap;\n"
-    "        this.len--;\n"
-    "      }\n"
-    "    }\n"
-    "    if (++this.reportCtr >= 40) {\n"
-    "      this.reportCtr = 0;\n"
-    "      this.port.postMessage({ bufMs: (this.len / 22050) * 1000, underruns: this.underruns, overruns: this.overruns });\n"
-    "    }\n"
-    "    return true;\n"
-    "  }\n"
-    "}\n"
-    "registerProcessor('pcm-ring', PcmRingProcessor);\n"
-    "`;\n"
-    "const statusEl = document.getElementById('status');\n"
-    "const statsEl = document.getElementById('stats');\n"
-    "const bufEl = document.getElementById('buf');\n"
-    "const volEl = document.getElementById('vol');\n"
-    "const bufVal = document.getElementById('bufval');\n"
-    "const volVal = document.getElementById('volval');\n"
-    "let workletNode = null, ws = null, lastTs = 0, lastSeq = null, gaps = 0;\n"
-    "let bytesWin = 0, pktsWin = 0, winStart = performance.now(), jit = [];\n"
-    "let wStats = { bufMs: 0, underruns: 0, overruns: 0 };\n"
-    "function sendCfg() {\n"
-    "  bufVal.textContent = bufEl.value; volVal.textContent = volEl.value;\n"
-    "  if (workletNode) workletNode.port.postMessage({ type: 'cfg', bufMs: +bufEl.value, gain: +volEl.value / 100 });\n"
-    "}\n"
-    "bufEl.oninput = sendCfg; volEl.oninput = sendCfg;\n"
-    "document.getElementById('start').onclick = async (ev) => {\n"
-    "  ev.target.disabled = true;\n"
-    "  const ctx = new (window.AudioContext || window.webkitAudioContext)();\n"
-    "  await ctx.resume();\n"
-    "  if (ctx.audioWorklet) {\n"
-    "    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));\n"
-    "    await ctx.audioWorklet.addModule(url);\n"
-    "    workletNode = new AudioWorkletNode(ctx, 'pcm-ring', { outputChannelCount: [2] });\n"
-    "    workletNode.port.onmessage = (e) => { wStats = e.data; };\n"
-    "    workletNode.connect(ctx.destination);\n"
-    "    sendCfg();\n"
-    "  } else {\n"
-    "    statusEl.textContent = 'AudioWorklet unavailable (HTTPS/localhost required)';\n"
-    "    return;\n"
-    "  }\n"
-    "  const proto = location.protocol === 'https:' ? 'wss' : 'ws';\n"
-    "  ws = new WebSocket(`${proto}://${location.host}/ws`);\n"
-    "  ws.binaryType = 'arraybuffer';\n"
-    "  ws.onopen = () => { statusEl.textContent = `Connected (${ctx.sampleRate} Hz)`; };\n"
-    "  ws.onclose = () => { statusEl.textContent = 'Disconnected'; };\n"
-    "  ws.onmessage = (e) => {\n"
-    "    const now = performance.now();\n"
-    "    if (lastTs) jit.push(Math.abs((now - lastTs) - 20.0));\n"
-    "    lastTs = now;\n"
-    "    const dv = new DataView(e.data);\n"
-    "    const seq = dv.getUint32(0, true);\n"
-    "    if (lastSeq !== null && seq !== (lastSeq + 1)) gaps += Math.max(0, seq - lastSeq - 1);\n"
-    "    lastSeq = seq;\n"
-    "    const pcm = e.data.slice(8);\n"
-    "    bytesWin += e.data.byteLength; pktsWin++;\n"
-    "    workletNode.port.postMessage({ type: 'pcm', buf: pcm }, [pcm]);\n"
-    "    if (now - winStart >= 1000) {\n"
-    "      const dt = (now - winStart) / 1000;\n"
-    "      jit.sort((a, b) => a - b);\n"
-    "      const p50 = jit.length ? jit[Math.floor(jit.length * 0.5)] : 0;\n"
-    "      const mx = jit.length ? jit[jit.length - 1] : 0;\n"
-    "      statsEl.textContent = `buffer: ${wStats.bufMs.toFixed(1)} ms\\nrate: ${(pktsWin/dt).toFixed(1)} pkt/s (${(bytesWin/dt/1024).toFixed(1)} KB/s)\\njitter p50/max: ${p50.toFixed(1)} / ${mx.toFixed(1)} ms\\ngaps: ${gaps}  underruns: ${wStats.underruns}  overruns: ${wStats.overruns}`;\n"
-    "      jit = []; bytesWin = 0; pktsWin = 0; winStart = now;\n"
-    "    }\n"
-    "  };\n"
-    "};\n"
-    "</script></body></html>\n";
+#include "player.inc"
+;
 
 /* --------------------------------------------------------------------------
  * Server state & socket helpers
@@ -260,14 +107,17 @@ typedef struct {
     int fd;
     int active;
     int is_ws;
-    char req_buf[1024];
+    int upgrading;
+    char response[256];
+    size_t response_len, sent;
+    char req_buf[8192];
     size_t req_len;
 } http_client_t;
 
 static pthread_mutex_t g_srv_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_srv_thread;
 static int g_srv_running = 0;
-static volatile int g_srv_stop = 0;
+static _Atomic int g_srv_stop;
 
 static int g_pcm_listen_fd = -1;
 static int g_ws_listen_fd = -1;
@@ -281,9 +131,16 @@ static uint32_t g_seq = 0;
 static uint64_t g_chunks_sent = 0;
 static uint64_t g_client_drops = 0;
 
-static void set_nonblock(int fd) {
+static int configure_socket(int fd) {
+    if (fd < 0) return -1;
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (fd >= FD_SETSIZE || flags < 0 ||
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 static void set_nodelay(int fd) {
@@ -292,12 +149,11 @@ static void set_nodelay(int fd) {
 }
 
 static int bind_loopback_listener(int port, int *out_port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = configure_socket(socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return -1;
 
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    set_nonblock(fd);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -369,29 +225,25 @@ static void handle_http_request(http_client_t *c) {
             char accept_b64[64];
             kitty_base64_encode(digest, sizeof(digest), accept_b64);
 
-            char resp[256];
-            int rlen = snprintf(
-                resp,
-                sizeof(resp),
+            c->response_len = (size_t)snprintf(
+                c->response,
+                sizeof(c->response),
                 "HTTP/1.1 101 Switching Protocols\r\n"
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 "Sec-WebSocket-Accept: %s\r\n\r\n",
                 accept_b64
             );
-            (void)send(c->fd, resp, (size_t)rlen, 0);
-            c->is_ws = 1;
-            c->req_len = 0;
+            c->upgrading = 1;
             return;
         }
     }
 
     /* Serve the self-contained AudioWorklet HTML player for any HTTP GET. */
-    char hdr[256];
     size_t body_len = sizeof(k_player_html) - 1;
-    int hlen = snprintf(
-        hdr,
-        sizeof(hdr),
+    c->response_len = (size_t)snprintf(
+        c->response,
+        sizeof(c->response),
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/html; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
@@ -399,31 +251,47 @@ static void handle_http_request(http_client_t *c) {
         "Connection: close\r\n\r\n",
         body_len
     );
-    (void)send(c->fd, hdr, (size_t)hlen, 0);
-    size_t sent = 0;
-    while (sent < body_len) {
-        ssize_t n = send(c->fd, k_player_html + sent, body_len - sent, 0);
-        if (n > 0) sent += (size_t)n;
-        else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-            fd_set wf;
-            FD_ZERO(&wf);
-            FD_SET(c->fd, &wf);
-            struct timeval tv = {0, 50000};
-            if (select(c->fd + 1, NULL, &wf, NULL, &tv) <= 0) break;
-        } else {
-            break;
-        }
-    }
+}
+
+static void close_http(http_client_t *c) {
     close(c->fd);
     c->fd = -1;
     c->active = 0;
 }
 
+/* Keep pending HTTP writes out of the mixer. Never wait for a browser while
+ * holding g_srv_lock, and never send PCM before the entire 101 is delivered. */
+static void flush_response(http_client_t *c) {
+    size_t header = c->response_len;
+    if (header >= sizeof(c->response)) {
+        close_http(c);
+        return;
+    }
+    size_t total = header + (c->upgrading ? 0 : sizeof(k_player_html) - 1);
+    const char *p = c->sent < header ? c->response + c->sent : k_player_html + (c->sent - header);
+    size_t len = (c->sent < header ? header : total) - c->sent;
+    ssize_t n = send(c->fd, p, len, 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+    if (n <= 0) {
+        close_http(c);
+        return;
+    }
+    c->sent += (size_t)n;
+    if (c->sent != total) return;
+    if (c->upgrading) {
+        c->is_ws = 1;
+        c->response_len = 0;
+    } else {
+        close_http(c);
+    }
+}
+
 static void *srv_thread_main(void *arg) {
     (void)arg;
     while (!g_srv_stop) {
-        fd_set rfds;
+        fd_set rfds, wfds;
         FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
         int max_fd = -1;
 
         pthread_mutex_lock(&g_srv_lock);
@@ -437,21 +305,21 @@ static void *srv_thread_main(void *arg) {
         }
         for (int i = 0; i < MAX_AUDIO_CLIENTS; i++) {
             if (g_http_clients[i].active && g_http_clients[i].fd >= 0) {
-                FD_SET(g_http_clients[i].fd, &rfds);
+                if (g_http_clients[i].response_len) FD_SET(g_http_clients[i].fd, &wfds);
+                else FD_SET(g_http_clients[i].fd, &rfds);
                 if (g_http_clients[i].fd > max_fd) max_fd = g_http_clients[i].fd;
             }
         }
         pthread_mutex_unlock(&g_srv_lock);
 
         struct timeval tv = {0, 50000}; /* 50 ms tick for clean shutdown */
-        int rc = (max_fd >= 0) ? select(max_fd + 1, &rfds, NULL, NULL, &tv) : 0;
+        int rc = (max_fd >= 0) ? select(max_fd + 1, &rfds, &wfds, NULL, &tv) : 0;
         if (rc <= 0) continue;
 
         pthread_mutex_lock(&g_srv_lock);
         if (g_pcm_listen_fd >= 0 && FD_ISSET(g_pcm_listen_fd, &rfds)) {
-            int cfd = accept(g_pcm_listen_fd, NULL, NULL);
+            int cfd = configure_socket(accept(g_pcm_listen_fd, NULL, NULL));
             if (cfd >= 0) {
-                set_nonblock(cfd);
                 set_nodelay(cfd);
                 int placed = 0;
                 for (int i = 0; i < MAX_AUDIO_CLIENTS; i++) {
@@ -467,9 +335,8 @@ static void *srv_thread_main(void *arg) {
         }
 
         if (g_ws_listen_fd >= 0 && FD_ISSET(g_ws_listen_fd, &rfds)) {
-            int cfd = accept(g_ws_listen_fd, NULL, NULL);
+            int cfd = configure_socket(accept(g_ws_listen_fd, NULL, NULL));
             if (cfd >= 0) {
-                set_nonblock(cfd);
                 set_nodelay(cfd);
                 int placed = 0;
                 for (int i = 0; i < MAX_AUDIO_CLIENTS; i++) {
@@ -487,7 +354,12 @@ static void *srv_thread_main(void *arg) {
 
         for (int i = 0; i < MAX_AUDIO_CLIENTS; i++) {
             http_client_t *c = &g_http_clients[i];
-            if (!c->active || c->fd < 0 || !FD_ISSET(c->fd, &rfds)) continue;
+            if (!c->active || c->fd < 0) continue;
+            if (c->response_len && FD_ISSET(c->fd, &wfds)) {
+                flush_response(c);
+                continue;
+            }
+            if (!FD_ISSET(c->fd, &rfds)) continue;
 
             if (!c->is_ws) {
                 ssize_t n = recv(
@@ -500,10 +372,9 @@ static void *srv_thread_main(void *arg) {
                     c->req_len += (size_t)n;
                     c->req_buf[c->req_len] = '\0';
                     handle_http_request(c);
+                    if (!c->response_len && c->req_len == sizeof(c->req_buf) - 1) close_http(c);
                 } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    close(c->fd);
-                    c->fd = -1;
-                    c->active = 0;
+                    close_http(c);
                 }
             } else {
                 /* Drain client frames (pings/close); close on EOF or close opcode 0x8. */
@@ -511,9 +382,7 @@ static void *srv_thread_main(void *arg) {
                 ssize_t n = recv(c->fd, tmp, sizeof(tmp), 0);
                 if (n == 0 || (n > 0 && (tmp[0] & 0x0F) == 0x08) ||
                     (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    close(c->fd);
-                    c->fd = -1;
-                    c->active = 0;
+                    close_http(c);
                 }
             }
         }
@@ -523,7 +392,8 @@ static void *srv_thread_main(void *arg) {
 }
 
 int rex_audio_srv_start(const rex_audio_srv_config_t *cfg) {
-    if (!cfg) return -1;
+    if (!cfg || g_srv_running || cfg->pcm_port < 0 || cfg->pcm_port > 65535 ||
+        cfg->ws_port < 0 || cfg->ws_port > 65535 || (!cfg->pcm_port && !cfg->ws_port)) return -1;
     signal(SIGPIPE, SIG_IGN);
 
     pthread_mutex_lock(&g_srv_lock);
@@ -553,12 +423,12 @@ int rex_audio_srv_start(const rex_audio_srv_config_t *cfg) {
     }
     pthread_mutex_unlock(&g_srv_lock);
 
-    if (g_pcm_listen_fd >= 0 || g_ws_listen_fd >= 0) {
-        g_srv_stop = 0;
-        if (pthread_create(&g_srv_thread, NULL, srv_thread_main, NULL) == 0) {
-            g_srv_running = 1;
-        }
+    g_srv_stop = 0;
+    if (pthread_create(&g_srv_thread, NULL, srv_thread_main, NULL) != 0) {
+        rex_audio_srv_stop();
+        return -1;
     }
+    g_srv_running = 1;
     return 0;
 }
 

@@ -1,4 +1,5 @@
 /* A pipe and a manual clock let us split terminal input at every byte. */
+#include "audio_jitter.h"
 #include "doomkeys.h"
 #include "frame_pacer.h"
 #include "kitty_gfx.h"
@@ -135,6 +136,23 @@ static void test_text(void) {
     CHECK(empty());
 }
 
+static void test_jitter(void) {
+    audio_jitter_t j = {.target_ms = JITTER_START_MS};
+    for (int i = 0; i < 4 * JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
+    CHECK(j.target_ms == 40);
+    for (int i = 0; i < JITTER_WINDOW; i++) jitter_observe(&j, i < 5 ? 32 : 1, 0);
+    CHECK(j.target_ms == 100);
+    for (int i = 0; i < 10; i++) jitter_observe(&j, 15, 1);
+    CHECK(j.target_ms == 160);
+    for (int i = 0; i < 3 * JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
+    CHECK(j.target_ms == 160);
+    for (int i = 0; i < JITTER_WINDOW; i++) jitter_observe(&j, 2, 0);
+    CHECK(j.target_ms == 140);
+    CHECK(playback_step(40, 40) == 1);
+    CHECK(playback_step(100, 40) == 1.005);
+    CHECK(playback_step(20, 140) == 0.995);
+}
+
 static void test_pacing(void) {
     /* Each tick delivers an old frame, then a new one. The first may be
      * early or late. A duplicate must never spend the next deadline. */
@@ -187,6 +205,7 @@ int main(void) {
     test_keyboard();
     test_text();
     test_pacing();
+    test_jitter();
     test_resize(0);
     test_resize(1);
     close(fds[0]);

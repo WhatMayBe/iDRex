@@ -1,8 +1,8 @@
 CC       := clang
-CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations \
+CFLAGS   = -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations \
             -Wno-pointer-sign -Wno-format-security -D_DEFAULT_SOURCE \
             -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
-            -Isrc -Ithird_party/doomgeneric/doomgeneric
+            -Isrc -I$(OBJDIR)/src -Ithird_party/doomgeneric/doomgeneric
 LDFLAGS  :=
 LIBS     := -lm -lz -lpthread
 
@@ -102,6 +102,12 @@ idrex_audio: $(AUDIO_CLIENT_OBJ)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(AUDIO_CLIENT_LIBS)
 endif
 
+# Keep the client editable as HTML and ship it inside the standalone server.
+$(OBJDIR)/src/player.inc: web/player.html | $(OBJDIR)/src
+	LC_ALL=C sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n"/' $< > $@.tmp
+	mv $@.tmp $@
+
+$(OBJDIR)/src/rex_audio_srv.o: $(OBJDIR)/src/player.inc
 $(OBJDIR)/src/%.o: src/%.c | $(OBJDIR)/src
 	@echo "[cc] $<"
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -124,11 +130,15 @@ clean:
 	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
 
 .PHONY: test
-$(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o src/frame_pacer.h
+$(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o src/frame_pacer.h src/audio_jitter.h
 	$(CC) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
 
-test: all $(OBJDIR)/test_core
+$(OBJDIR)/test_audio_server: tests/audio_server.c $(OBJDIR)/src/rex_audio_srv.o $(OBJDIR)/src/kitty_gfx.o $(OBJDIR)/src/rex_tty.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
+
+test: all $(OBJDIR)/test_core $(OBJDIR)/test_audio_server
 	$(OBJDIR)/test_core
+	@if command -v node >/dev/null; then node tests/test_player.js; else echo "Skipping browser tests (Node.js unavailable)"; fi
 	python3 -B -m unittest discover -s tests -v
 
 -include $(SRC_DEPS)
