@@ -45,6 +45,12 @@ def wait_for(description, probe, timeout=12):
     raise RuntimeError(f"Timed out waiting for {description}")
 
 
+def quit_game(rex, session, block):
+    # iDRex exits on press. Over a slow connection Rex can attempt the
+    # default key release after the game pane has already closed.
+    rex("send-key", "-s", session, "-b", block, "--action", "press", "ctrl+q")
+
+
 def smoke(server, version):
     def rex(*args):
         return subprocess.check_output(
@@ -126,7 +132,7 @@ def smoke(server, version):
         keys(game, "enter")
         wait_for("the saved level", lambda: re.search(r"E1M1 · \d+ HP", title()))
         print("Changed levels and restored E1M1 through the load menu", flush=True)
-        keys(game, "ctrl+q")
+        quit_game(rex, session, game)
         wait_for("both gameplay panes to close", lambda: blocks() == [control])
         keys(control, "enter")
         wait_for("remote cleanup", lambda: "CLEAN" in screen(control))

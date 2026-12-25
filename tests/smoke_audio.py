@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 
-from smoke_rex import wait_for
+from smoke_rex import quit_game, wait_for
 from test_supervisor import ROOT, SCRIPT
 
 # Run a deterministic, quiet level until the test fires the pistol. Request
@@ -70,7 +70,7 @@ def smoke(server, receiver, version, directory):
         rex("send-key", "-s", session, "-b", game[0], name)
 
     def close(game):
-        key(game, "ctrl+q")
+        quit_game(rex, session, game[0])
         if game[1].wait(timeout=12):
             raise RuntimeError("Forward supervisor did not exit cleanly")
         if "SUMMARY" not in game[2].read_text():
