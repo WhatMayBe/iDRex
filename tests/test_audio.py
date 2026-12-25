@@ -193,6 +193,18 @@ class ServerTests(unittest.TestCase):
                             sequence.append(struct.unpack("<II", frames.read(8))[0])
                             self.assertEqual(frames.read(len(CHUNK)), CHUNK)
                         self.assertEqual(sequence, list(range(sequence[0], sequence[0] + 3)))
+
+                        # The browser sends a masked Close on Stop Audio. PCM
+                        # already in flight may precede the acknowledgement.
+                        ws.sendall(b"\x88\x80" + os.urandom(4))
+                        deadline = time.monotonic() + 2
+                        header = frames.read(2)
+                        while header == b"\x82\x7e" and time.monotonic() < deadline:
+                            self.assertEqual(frames.read(2), struct.pack(">H", len(CHUNK) + 8))
+                            self.assertEqual(len(frames.read(len(CHUNK) + 8)), len(CHUNK) + 8)
+                            header = frames.read(2)
+                        self.assertEqual(header, b"\x88\x00")
+                        self.assertEqual(frames.read(1), b"")
             finally:
                 server.stdin.close()
                 try:

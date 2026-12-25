@@ -379,11 +379,15 @@ static void *srv_thread_main(void *arg) {
                     close_http(c);
                 }
             } else {
-                /* Drain client frames (pings/close); close on EOF or close opcode 0x8. */
-                uint8_t tmp[128];
+                /* Acknowledge Stop Audio before closing the transport. Never
+                 * hold up the mixer if the client is already gone or blocked. */
+                uint8_t tmp[2 + 4 + 125]; /* header, mask, and control payload */
                 ssize_t n = recv(c->fd, tmp, sizeof(tmp), 0);
-                if (n == 0 || (n > 0 && (tmp[0] & 0x0F) == 0x08) ||
-                    (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                if (n > 0 && (tmp[0] & 0x0F) == 0x08) {
+                    const uint8_t reply[] = {0x88, 0}; /* FIN, Close, empty payload */
+                    write_nonblock_all(c->fd, reply, sizeof(reply));
+                    close_http(c);
+                } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                     close_http(c);
                 }
             }
