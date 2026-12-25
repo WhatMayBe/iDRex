@@ -15,6 +15,7 @@ import tempfile
 import termios
 import time
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 WADS = Path(os.environ.get("IDREX_TEST_WADS", ROOT / "wads")).resolve()
@@ -66,10 +67,10 @@ class Terminal:
     def send(self, data):
         os.write(self.fd, data)
 
-    def _read(self, wait):
+    def _read(self, wait, limit=65536):
         if select.select([self.fd], [], [], wait)[0]:
             try:
-                chunk = os.read(self.fd, 65536)
+                chunk = os.read(self.fd, limit)
             except OSError as err:
                 if err.errno != errno.EIO:
                     raise
@@ -95,6 +96,34 @@ class Terminal:
         end = time.monotonic() + seconds
         while self.code is None and time.monotonic() < end:
             self.poll()
+
+    def pump_limited(self, seconds, kib_per_second):
+        """Drain the PTY at a controlled rate without banking idle time."""
+        speed = kib_per_second * 1024
+        packet = max(1, int(speed * 0.008))
+        ready = time.monotonic()
+        end = ready + seconds
+        while time.monotonic() < end:
+            now = time.monotonic()
+            if now < ready:
+                time.sleep(min(ready, end) - now)
+                continue
+            before = len(self.output)
+            if self._read(0.02, packet):
+                ready = max(ready, time.monotonic() - 0.004) + (len(self.output) - before) / speed
+
+    def wait_for_video_recovery(self, cap):
+        pattern = rb"\[video\] adaptive target=(\d+) cap=%d " % cap
+
+        def targets():
+            return [int(rate) for rate in re.findall(pattern, self.log.read_bytes())]
+
+        limited = targets()
+        if not limited or not 0 < limited[-1] < cap:
+            raise AssertionError(f"Expected a lower target under load, got {limited}, cap={cap}")
+        self.wait(lambda: any(rate > limited[-1] for rate in targets()[len(limited):]), timeout=6)
+        if max(targets()) > cap:
+            raise AssertionError(f"Exceeded {cap} fps after recovery")
 
     def wait(self, condition, timeout=5, drain=True):
         end = time.monotonic() + timeout
@@ -185,7 +214,7 @@ class RuntimeTests(unittest.TestCase):
         stub.chmod(0o755)
         for flags in (["--audio", "--audio-pcm-port", "19930", "--audio-ws-port", "0"],
                       ["--audio-open"]):
-            args = ["--fps", "25", *flags, "-file", "one mod.wad", "two.wad"]
+            args = ["--fps", "25", *flags, "-file", "one mod.wad", "two.wad", "--adaptive"]
             with self.subTest(flags=flags), self.launch("idrex", *args, wad="freedoom1.wad") as t:
                 t.wait(lambda: b"Press Enter" in t.output)
                 t.send(b"\n")
@@ -193,6 +222,17 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual((self.home / "argv").read_text().splitlines(),
                                  ["--fps", "25", "-file", "one mod.wad", "two.wad",
                                   "-iwad", "freedoom1.wad"])
+
+    def test_older_benchmark_keeps_requested_fixed_rate(self):
+        stub = self.home / ".local/bin/rex_gfx_bench"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'old help';"
+                        " else printf '%s\\n' \"$@\" > \"$HOME/argv\"; fi\n")
+        stub.chmod(0o755)
+        with self.launch("rex_gfx_bench", "--fps", "24", "--adaptive", "--halfblock") as t:
+            self.assertEqual(t.finish(), 0)
+            self.assertEqual((self.home / "argv").read_text().splitlines(),
+                             ["--fps", "24", "--halfblock"])
 
     def test_missing_iwad_visible_after_terminal_restore(self):
         with Terminal(self.home, [GAME, "-iwad", "missing.wad", "-nogui"], log=False) as t:
@@ -217,16 +257,43 @@ class RuntimeTests(unittest.TestCase):
             t.pump(0.25)
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
-            frames = t.output.split(b"\x1b[?2026h")[1:]
-            self.assertGreaterEqual(len(frames), 2)
-            for frame in frames:
-                body, end, _ = frame.partition(b"\x1b[?2026l")
-                self.assertTrue(end)
-                chunks = re.findall(rb"\x1b_G[^;]*?m=([01]);([A-Za-z0-9+/=]+)\x1b\\", body)
-                self.assertTrue(chunks)
-                self.assertEqual(b"".join(m for m, _ in chunks), b"1" * (len(chunks) - 1) + b"0")
-                pixels = base64.b64decode(b"".join(s for _, s in chunks), validate=True)
-                self.assertEqual(len(pixels), 320 * 200 * 3)
+            self.assert_benchmark_frames(t.output, compressed=False)
+
+    def assert_benchmark_frames(self, output, compressed):
+        frames = output.split(b"\x1b[?2026h")[1:]
+        self.assertGreaterEqual(len(frames), 2)
+        for frame in frames:
+            body, end, _ = frame.partition(b"\x1b[?2026l")
+            self.assertTrue(end)
+            chunks = re.findall(rb"\x1b_G[^;]*?m=([01]);([A-Za-z0-9+/=]+)\x1b\\", body)
+            self.assertTrue(chunks)
+            self.assertEqual(b"".join(m for m, _ in chunks), b"1" * (len(chunks) - 1) + b"0")
+            pixels = base64.b64decode(b"".join(s for _, s in chunks), validate=True)
+            self.assertEqual(b",o=z," in body, compressed)
+            if compressed:
+                pixels = zlib.decompress(pixels)
+            self.assertEqual(len(pixels), 320 * 200 * 3)
+
+            center = (100 * 320 + 160) * 3
+            self.assertEqual(pixels[center:center + 3], b"\xff\x3b\x30")
+
+    def test_adaptive_benchmark_responds_to_a_slow_reader_and_recovers(self):
+        with Terminal(self.home, [BENCH, "--adaptive", "--fps", 24]) as t:
+            t.wait(lambda: b"[bench] start" in t.log.read_bytes())
+            t.pump_limited(1.35, 80)
+            t.wait_for_video_recovery(24)
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+            self.assert_benchmark_frames(t.output, compressed=True)
+
+    def test_adaptive_respects_raw_and_halfblock_output(self):
+        for mode in ("--no-zlib", "--halfblock"):
+            with self.subTest(mode=mode), Terminal(self.home, [BENCH, "--adaptive", mode,
+                                                                "--fps", 10, "--duration", 1.35]) as t:
+                self.assertEqual(t.finish(), 0)
+                self.assertRegex(t.log.read_bytes(), rb"\[video\] adaptive target=\d+ cap=10 zlib=0")
+                self.assertNotIn(b",o=z", t.output)
+                self.assertEqual(b"\x1b_Ga=T" in t.output, mode == "--no-zlib")
 
     def test_short_session(self):
         with Terminal(self.home, [BENCH, "--duration", "0.20"]) as t:
@@ -412,6 +479,34 @@ class SaveTests(unittest.TestCase):
                 t.send(b"\x11")
             self.assertNotEqual(t.finish(), 0)
             self.assertIn(b"absent.wad", t.output)
+
+    def test_game_status_changes_between_capped_frames(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters",
+                "-warp", 1, 1, "--fps", 1]
+        with Terminal(self.home, args) as t:
+            # Let the level transition finish. Open the menu just after a frame.
+            t.wait(lambda: t.output.count(b"\x1b[?2026l") >= 3)
+            self.assertIn(b"\x1b]7501;state=working", t.output)
+            start = len(t.output)
+            t.send(key("\x1b"))
+            t.wait(lambda: b"\x1b]7501;state=idle" in t.output[start:])
+            before_idle = t.output[start:].split(b"\x1b]7501;state=idle", 1)[0]
+            self.assertNotIn(b"\x1b[?2026h", before_idle)
+            self.assertNotIn(b"[video] adaptive", t.log.read_bytes())
+            t.send(b"\x11")
+            self.assertEqual(t.finish(), 0)
+
+    def test_adaptive_game_catches_up_after_a_stalled_reader(self):
+        args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters",
+                "-warp", 1, 1, "--adaptive", "--fps", 20]
+        with Terminal(self.home, args) as t:
+            t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
+            t.send(b"\033[1;1:1D")
+            t.pump_limited(1.5, 240)
+            t.wait_for_video_recovery(20)
+            t.send(b"\033[1;1:3D\x11")
+            self.assertEqual(t.finish(), 0)
+            self.assertEqual(t.output.count(b"\x1b[?2026h"), t.output.count(b"\x1b[?2026l"))
 
     def test_no_status_suppresses_title_and_status_on_exit(self):
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "--no-status"]

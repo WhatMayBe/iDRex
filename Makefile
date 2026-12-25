@@ -13,7 +13,7 @@ REX_CONFIG_DIR ?= $(HOME)/.config/rex
 IDREX_CPPFLAGS = -D_DEFAULT_SOURCE -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
                  -Isrc -I$(OBJDIR)/src -I$(DOOM_DIR)
 
-COMMON_SRCS  := src/rex_tty.c src/kitty_gfx.c src/kitty_input.c src/rex_status.c
+COMMON_SRCS  := src/rex_tty.c src/kitty_gfx.c src/kitty_input.c src/rex_status.c src/video_rate.c
 COMMON_OBJS  := $(patsubst src/%.c,$(OBJDIR)/src/%.o,$(COMMON_SRCS))
 BENCH_OBJ    := $(OBJDIR)/src/rex_gfx_bench.o
 DOOM_REX_OBJ := $(addprefix $(OBJDIR)/src/,doomgeneric_rex.o rex_wad.o rex_saves.o \
@@ -153,7 +153,7 @@ clean:
 
 .PHONY: test
 $(OBJDIR)/test_core: tests/test_core.c $(OBJDIR)/src/kitty_input.o $(OBJDIR)/src/kitty_gfx.o \
-                     src/frame_pacer.h src/audio_jitter.h
+                     $(OBJDIR)/src/video_rate.o src/frame_pacer.h src/audio_jitter.h src/video_rate.h
 	$(CC) $(CPPFLAGS) $(IDREX_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c %.o,$^) -o $@ $(LIBS)
 
 $(OBJDIR)/test_audio_server: tests/audio_server.c $(OBJDIR)/src/rex_audio_srv.o \

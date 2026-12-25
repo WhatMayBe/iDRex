@@ -19,7 +19,7 @@ typedef struct {
     uint64_t dropped;
     uint64_t payload_bytes;
     uint64_t wire_bytes;
-    uint64_t encode_us;     /* pack + hash + zlib + base64/ANSI format */
+    uint64_t encode_us;     /* compare + pack + zlib + base64/ANSI format */
     uint64_t write_us;      /* Elapsed time to deliver the complete frame */
     uint64_t max_frame_us;  /* worst single-frame (encode + write) time */
 } kitty_gfx_interval_t;
@@ -28,7 +28,7 @@ typedef struct {
     uint64_t frames_sent;
     uint64_t total_payload_bytes;
     uint64_t total_wire_bytes;
-    uint64_t frames_skipped;    /* Unchanged framebuffer (FNV-1a hash match). */
+    uint64_t frames_skipped;    /* Unchanged RGB pixels. */
     uint64_t frames_dropped;    /* PTY was not writable (backpressure drop). */
     uint64_t total_encode_us;
     uint64_t total_write_us;
@@ -50,6 +50,9 @@ typedef struct kitty_gfx_renderer kitty_gfx_renderer_t;
  */
 kitty_gfx_renderer_t *kitty_gfx_create(const kitty_gfx_config_t *cfg);
 
+/* Adjust compression between frames. Raw and half-block output remain raw. */
+void kitty_gfx_set_zlib_level(kitty_gfx_renderer_t *r, int level);
+
 /* Free all buffers associated with the renderer. */
 void kitty_gfx_destroy(kitty_gfx_renderer_t *r);
 
@@ -58,7 +61,7 @@ void kitty_gfx_destroy(kitty_gfx_renderer_t *r);
  * classic 4:3 display aspect ratio.
  *
  * When `force_redraw` is non-zero (e.g. first frame or after SIGWINCH), skips
- * hash deduplication, clears borders, and re-places the frame at the new size.
+ * pixel comparison, clears borders, and re-places the frame at the new size.
  *
  * Returns:
  *   1 if the frame was submitted for delivery

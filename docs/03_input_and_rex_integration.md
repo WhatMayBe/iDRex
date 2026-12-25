@@ -52,10 +52,12 @@ The standalone [Lua module](../rex/idrex.lua) registers four Command Palette act
 
 | Action | Arguments | Behavior |
 | --- | --- | --- |
-| `idrex` | `wad`, `pwad`, `fps`, `save_dir`, `logs`, `audio`, `audio_open` | Play a selected game, optionally with a paired log pane |
-| `idrex_audio` | `wad`, `pwad`, `fps`, `save_dir`, `logs`, `browser` | Prefer native Mac audio when available. Force the browser with `browser=true`. |
-| `idrex_bench` | `burst`, `fps`, `halfblock`, `no_zlib` | Run the graphics and input benchmark with logs |
+| `idrex` | `wad`, `pwad`, `fps`, `adaptive`, `save_dir`, `logs`, `audio`, `audio_open` | Play a selected game, optionally with a paired log pane |
+| `idrex_audio` | `wad`, `pwad`, `fps`, `adaptive`, `save_dir`, `logs`, `browser` | Prefer native Mac audio when available. Force the browser with `browser=true`. |
+| `idrex_bench` | `burst`, `fps`, `adaptive`, `halfblock`, `no_zlib` | Run the graphics and input benchmark with logs |
 | `idrex_telemetry` | `block_id`, `ratio` | Attach a separate, independently closable log pane to a running game or benchmark |
+
+Both play actions enable [adaptive rendering](02_video_rendering.md#adaptive-pacing) for remote sessions when the caller omits `fps`. The launcher recognizes a named server, an iOS client, or a connection over TCP, Tailscale, or pairing. Unknown clients keep fixed pacing. Setting `adaptive=false` keeps the cap fixed. Setting `adaptive=true` works locally or remotely and treats `fps` as the ceiling. The benchmark requires explicit opt-in and rejects combining `adaptive=true` with `burst`. The launcher checks the host executable's help and omits `--adaptive` for older versions.
 
 When `rex.exec.session` is available, the launcher checks `--rex-help` before calling `--list-wads` on the same executable used for gameplay. Older hosts fall back to `com.superlogical.terminal.list_dir` and filename heuristics. Picking a mod offers automatic base selection or an explicit non-shareware base. Commas separate mods in an explicit `pwad` argument. The picker keeps complete paths intact.
 

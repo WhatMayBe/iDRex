@@ -5,6 +5,7 @@
 #include "rex_status.h"
 #include "rex_tty.h"
 #include "rex_args.h"
+#include "video_rate.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -90,13 +91,14 @@ static void render_test_frame(uint32_t *fb, uint32_t frame_num, int box_x, int b
 static void print_usage(const char *prog) {
     fprintf(
         stderr,
-        "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--burst [SECS]] [--duration SECS]\n",
+        "Usage: %s [--fps N] [--adaptive] [--no-zlib] [--halfblock] [--burst [SECS]] [--duration SECS]\n",
         prog
     );
 }
 
 int main(int argc, char **argv) {
     int target_fps = 35;
+    int adaptive = 0;
     int use_zlib = 1;
     int use_halfblock = 0;
     int burst_mode = 0;
@@ -105,6 +107,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--fps") == 0) {
             if (!rex_int_arg("--fps", argv[++i], 1, INT_MAX, &target_fps)) return 1;
+        } else if (strcmp(argv[i], "--adaptive") == 0) {
+            adaptive = 1;
         } else if (strcmp(argv[i], "--no-zlib") == 0) {
             use_zlib = 0;
         } else if (strcmp(argv[i], "--halfblock") == 0) {
@@ -127,6 +131,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (adaptive && burst_mode) {
+        fprintf(stderr, "--adaptive requires a paced benchmark. Remove --burst.\n");
+        return 1;
+    }
     if (rex_tty_init(1) != 0) {
         return 1;
     }
@@ -206,6 +214,7 @@ int main(int argc, char **argv) {
     uint32_t frame_num = 0;
     uint64_t start_ms = rex_tty_now_ms();
     uint64_t last_report_ms = start_ms;
+    video_rate_t rate = video_rate_init(target_fps, use_zlib && !use_halfblock, start_ms);
     int last_draw_cols = 0, last_draw_rows = 0, last_origin_col = 0, last_origin_row = 0;
     frame_pacer_t pacer = {0};
 
@@ -226,7 +235,8 @@ int main(int argc, char **argv) {
             if (pressed && dk == KEY_ESCAPE) goto done;
         }
 
-        if (!burst_mode && !frame_due(&pacer, now, (unsigned)target_fps, 0)) {
+        if (adaptive) video_rate_poll(&rate, now, &pacer, gfx);
+        if (!burst_mode && !frame_due(&pacer, now, (unsigned)rate.fps, 0)) {
             rex_tty_sleep(1);
             continue;
         }
@@ -293,11 +303,13 @@ int main(int argc, char **argv) {
             if (rex_tty_log_enabled()) {
                 char ts[16];
                 format_wall_time(ts, sizeof(ts), 0);
+                if (adaptive) video_rate_log(&rate);
+                budget_ms = 1000.0 / rate.fps;
                 const char *badge = "OK";
                 if (burst_mode) {
                     if (iv.dropped > 0 || fps < 100.0) badge = "SLOW";
                 } else {
-                    if (iv.dropped > 0 || fps < (double)target_fps * 0.90) {
+                    if (iv.dropped > 0 || fps < (double)rate.fps * 0.90) {
                         badge = "SLOW";
                     } else if (max_ms > budget_ms) {
                         badge = "SPIKE";
@@ -326,7 +338,7 @@ int main(int argc, char **argv) {
                         ts,
                         badge,
                         fps,
-                        target_fps,
+                        rate.fps,
                         (unsigned long long)iv.sent,
                         (unsigned long long)iv.skipped,
                         (unsigned long long)iv.dropped,

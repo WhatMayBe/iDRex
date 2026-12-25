@@ -13,6 +13,7 @@
 #include "rex_status.h"
 #include "rex_tty.h"
 #include "rex_wad.h"
+#include "video_rate.h"
 
 #include <ctype.h>
 #include <fcntl.h>
@@ -27,10 +28,12 @@
 #include <unistd.h>
 
 #define IDREX_VERSION "0.2.0"
-#define IDREX_FEATURES "pwad,telemetry,audio,list-wads,save-dir"
+#define IDREX_FEATURES "pwad,telemetry,audio,list-wads,save-dir,adaptive"
 
 /* Rex-specific runtime options stripped before forwarding argv to Doom. */
 static int g_target_fps = 35;
+static int g_adaptive;
+static video_rate_t g_rate;
 static int g_use_zlib = 1;
 static int g_use_halfblock = 0;
 static int g_enable_status = 1;
@@ -178,6 +181,8 @@ void DG_Init(void) {
 
     g_start_ms = rex_tty_now_ms();
     g_last_log_ms = g_start_ms;
+    int cap = g_adaptive && g_target_fps > 35 ? 35 : g_target_fps;
+    g_rate = video_rate_init(cap, g_use_zlib && !g_use_halfblock, g_start_ms);
 
     rex_tty_size_t sz = rex_tty_get_size();
     if (rex_tty_log_enabled()) {
@@ -188,7 +193,7 @@ void DG_Init(void) {
             DOOMGENERIC_RESX,
             DOOMGENERIC_RESY,
             g_use_halfblock ? "halfblock" : (g_use_zlib ? "kitty+zlib" : "kitty+raw"),
-            g_target_fps,
+            g_rate.fps,
             g_enable_status,
             g_enable_audio,
             ast.pcm_port,
@@ -213,13 +218,13 @@ void DG_DrawFrame(void) {
 
     /* Optional FPS cap (useful for reducing bandwidth over slow/mobile links). */
     frame_pacer_t candidate = g_pacer;
-    if (!game_frame_due(&candidate, now, (unsigned)g_target_fps, force_redraw)) return;
-
     if (g_gfx && DG_ScreenBuffer &&
+        game_frame_due(&candidate, now, (unsigned)g_rate.fps, force_redraw) &&
         kitty_gfx_draw_frame(g_gfx, (const uint32_t *)DG_ScreenBuffer, &sz, force_redraw) > 0) {
         g_pacer = candidate;
     }
 
+    if (g_adaptive) video_rate_poll(&g_rate, now, &g_pacer, g_gfx);
     if (now - g_last_log_ms >= 1000) {
         kitty_gfx_interval_t iv = kitty_gfx_take_interval(g_gfx);
         double dt_s = (double)(now - g_last_log_ms) / 1000.0;
@@ -228,6 +233,7 @@ void DG_DrawFrame(void) {
         g_last_log_ms = now;
 
         if (rex_tty_log_enabled()) {
+            if (g_adaptive) video_rate_log(&g_rate);
             double avg_wire_kb = iv.sent ? ((double)iv.wire_bytes / (double)iv.sent / 1024.0) : 0.0;
             double rate_kbs = ((double)iv.wire_bytes / dt_s) / 1024.0;
             double avg_enc_ms = iv.sent ? ((double)iv.encode_us / (double)iv.sent / 1000.0) : 0.0;
@@ -381,9 +387,10 @@ static void print_usage(const char *prog) {
     fprintf(
         stderr,
         "idrex %s (%s)\n"
-        "Usage: %s [--fps N] [--no-zlib] [--halfblock] [--no-status]\n"
+        "Usage: %s [--fps N] [--adaptive] [--no-zlib] [--halfblock] [--no-status]\n"
         "       [--audio] [--audio-pcm-port PORT] [--audio-ws-port PORT] [--audio-open]\n"
         "       [--save-dir PATH] [--list-wads] [--version] [--rex-help] [doom args...]\n"
+        "--adaptive adjusts frame rate and compression up to 35 fps. --fps can lower its ceiling.\n"
         "Saves are separate per game and mod set. Use --save-dir .savegame for old slots.\n"
         "Run with no flags after `make install` to auto-discover your installed IWAD.\n"
         "Pass `-iwad game.wad` or `-file my_mod.wad` explicitly. PWADs placed in\n"
@@ -417,6 +424,8 @@ int main(int argc, char **argv) {
             }
             doom_argv[doom_argc++] = argv[i];
             doom_argv[doom_argc++] = argv[++i];
+        } else if (!strcmp(arg, "--adaptive")) {
+            g_adaptive = 1;
         } else if (!strcmp(arg, "--no-zlib")) {
             g_use_zlib = 0;
         } else if (!strcmp(arg, "--halfblock")) {

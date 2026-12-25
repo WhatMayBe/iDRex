@@ -35,7 +35,11 @@ rex config reload
 
 Choose **iDRex: Play…** in the Command Palette, run `rex do idrex`, or type `idrex` on the server. For diagnostics, use **iDRex: Graphics & Input Benchmark** or **iDRex: Open Telemetry Pane**.
 
-`idrex --rex-help` lists the terminal options. The default cap is 35 fps. Use `--fps 25` to reduce bandwidth, `--halfblock` for terminals without Kitty Graphics, `--no-zlib` for uncompressed frames, or `--no-status` to suppress the tab title and program status.
+The game defaults to 35 fps. For a slower connection, run `idrex --adaptive`. The game adjusts frame rate and lossless compression when terminal writes slow down. Use `--fps 25` for a fixed cap or `--adaptive --fps 25` to adapt up to 25 fps. Game logic and input continue at their usual rate.
+
+The Rex play actions enable adaptation on remote sessions unless you specify `fps`. Use `rex do idrex adaptive=false` to turn it off or `rex do idrex adaptive=true fps=25` to set an adaptive ceiling. Older game hosts keep their fixed pacing.
+
+Run `idrex --rex-help` for all terminal options. Use `--halfblock` for terminals without Kitty Graphics, `--no-zlib` for uncompressed frames, or `--no-status` to suppress the tab title and program status.
 
 ## Games, mods, and saves
 
@@ -73,7 +77,7 @@ idrex --audio-open
 
 Both receivers start with a 60 ms buffer and adjust between 40 and 160 ms. For a fixed target, pass `--buffer-ms 70` to the native client or turn off automatic adjustment in the browser. The native client retries interrupted streams. `--exit-on-eof` stops after an established stream ends. `--connect-timeout` bounds the wait for a complete packet at startup and on reconnection.
 
-The mixer streams sound effects only. Audio can lag video on a congested tunnel. Lower `--fps` to reduce traffic. Safari may suspend a background tab on iOS. See [audio transport and buffering](docs/04_audio_streaming_and_sync.md) for protocol details and historical measurements.
+The mixer streams sound effects only. Audio can lag video on a congested tunnel. Lower `--fps` to limit video traffic if congestion persists. Safari may suspend a background tab on iOS. See [audio transport and buffering](docs/04_audio_streaming_and_sync.md) for protocol details and historical measurements.
 
 ## Development and testing
 
@@ -84,6 +88,8 @@ make -j4 test
 ```
 
 Tests use Python 3.9+, disposable terminals and homes, loopback sockets, and silent audio fixtures. Node.js and Lua enable the browser and launcher tests. Without both Freedoom IWADs the gameplay tests skip. Set `IDREX_TEST_WADS` to reuse a directory containing `freedoom1.wad` and `freedoom2.wad`. Native receiver tests run on macOS with output disabled.
+
+To compare video settings, use `rex do idrex_bench adaptive=true fps=25` for a paced benchmark or `python3 -B tests/measure_video.py --kib 768` to run the same Freedoom scene with fixed and adaptive pacing on a rate-limited terminal. See [video measurements](docs/02_video_rendering.md#measuring-recovery) for details.
 
 [Architecture and subsystem notes](docs/README.md) describe the renderer, keyboard protocol, save layout, and audio paths.
 

@@ -47,13 +47,13 @@ size_t kitty_base64_encode(const uint8_t *src, size_t src_len, char *dst) {
     return o;
 }
 
-static uint64_t fnv1a_hash(const uint8_t *data, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)data[i];
-        h *= 1099511628211ULL;
+/* Compare exactly, ignoring the unused high byte. Moving scenes usually
+ * differ near the start, and duplicates need no packing or compression. */
+static int same_pixels(const uint32_t *a, const uint32_t *b, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if ((a[i] ^ b[i]) & 0x00ffffffU) return 0;
     }
-    return h;
+    return 1;
 }
 
 struct kitty_gfx_renderer {
@@ -73,8 +73,8 @@ struct kitty_gfx_renderer {
     char *out_buf;
     size_t out_cap;
 
-    uint64_t prev_hash;
-    int has_prev_hash;
+    uint32_t *previous_pixels;
+    int zlib_level;
     int need_initial_clear;
     uint64_t pending_start_us, pending_submit_us;
 };
@@ -138,6 +138,8 @@ kitty_gfx_renderer_t *kitty_gfx_create(const kitty_gfx_config_t *cfg) {
     if (!r) return NULL;
 
     r->cfg = *cfg;
+    r->zlib_level = Z_BEST_SPEED;
+    r->previous_pixels = malloc((size_t)cfg->width * cfg->height * sizeof(uint32_t));
     r->rgb24_len = (size_t)cfg->width * (size_t)cfg->height * 3U;
     r->stats.last_raw_bytes = r->rgb24_len;
     r->need_initial_clear = 1;
@@ -155,7 +157,7 @@ kitty_gfx_renderer_t *kitty_gfx_create(const kitty_gfx_config_t *cfg) {
     r->out_cap = r->b64_cap + num_chunks * 32U + 4096U;
     r->out_buf = (char *)malloc(r->out_cap);
 
-    if (!r->rgb24_buf || !r->z_buf || !r->b64_buf || !r->out_buf) {
+    if (!r->previous_pixels || !r->rgb24_buf || !r->z_buf || !r->b64_buf || !r->out_buf) {
         kitty_gfx_destroy(r);
         return NULL;
     }
@@ -163,8 +165,13 @@ kitty_gfx_renderer_t *kitty_gfx_create(const kitty_gfx_config_t *cfg) {
     return r;
 }
 
+void kitty_gfx_set_zlib_level(kitty_gfx_renderer_t *r, int level) {
+    if (r && level >= Z_BEST_SPEED && level <= Z_BEST_COMPRESSION) r->zlib_level = level;
+}
+
 void kitty_gfx_destroy(kitty_gfx_renderer_t *r) {
     if (!r) return;
+    free(r->previous_pixels);
     free(r->rgb24_buf);
     free(r->z_buf);
     free(r->b64_buf);
@@ -297,7 +304,7 @@ static int draw_kitty(
 
     if (r->cfg.use_zlib) {
         uLongf zlen = (uLongf)r->z_cap;
-        int zrc = compress2(r->z_buf, &zlen, r->rgb24_buf, (uLong)r->rgb24_len, Z_BEST_SPEED);
+        int zrc = compress2(r->z_buf, &zlen, r->rgb24_buf, (uLong)r->rgb24_len, r->zlib_level);
         if (zrc == Z_OK && (size_t)zlen < r->rgb24_len) {
             payload = r->z_buf;
             payload_len = (size_t)zlen;
@@ -385,20 +392,8 @@ int kitty_gfx_draw_frame(
     if (force_redraw) r->need_initial_clear = 1;
     force_redraw = r->need_initial_clear;
 
-    /* Pack 0x00RRGGBB (4 bytes/px) down to RGB24 (3 bytes/px). */
     size_t pixel_count = (size_t)r->cfg.width * (size_t)r->cfg.height;
-    uint8_t *dst = r->rgb24_buf;
-    for (size_t i = 0; i < pixel_count; i++) {
-        uint32_t px = xrgb_pixels[i];
-        dst[0] = (uint8_t)((px >> 16) & 0xFFU);
-        dst[1] = (uint8_t)((px >> 8) & 0xFFU);
-        dst[2] = (uint8_t)(px & 0xFFU);
-        dst += 3;
-    }
-
-    /* Skip duplicate frames (menus, paused) unless a redraw was forced. */
-    uint64_t hash = fnv1a_hash(r->rgb24_buf, r->rgb24_len);
-    if (!force_redraw && r->has_prev_hash && hash == r->prev_hash) {
+    if (!force_redraw && same_pixels(xrgb_pixels, r->previous_pixels, pixel_count)) {
         r->stats.frames_skipped++;
         r->interval.skipped++;
         return 0;
@@ -411,13 +406,22 @@ int kitty_gfx_draw_frame(
         return 0;
     }
 
+    /* Pack 0x00RRGGBB (4 bytes/px) down to RGB24 (3 bytes/px). */
+    uint8_t *dst = r->rgb24_buf;
+    for (size_t i = 0; i < pixel_count; i++) {
+        uint32_t px = xrgb_pixels[i];
+        dst[0] = (uint8_t)((px >> 16) & 0xFFU);
+        dst[1] = (uint8_t)((px >> 8) & 0xFFU);
+        dst[2] = (uint8_t)(px & 0xFFU);
+        dst += 3;
+    }
+
     int rc = r->cfg.use_halfblock
                  ? draw_halfblock(r, tty_size, force_redraw, t_start)
                  : draw_kitty(r, tty_size, force_redraw, t_start);
     if (rc > 0) {
         r->need_initial_clear = 0;
-        r->prev_hash = hash;
-        r->has_prev_hash = 1;
+        memcpy(r->previous_pixels, xrgb_pixels, pixel_count * sizeof(*xrgb_pixels));
     }
     return rc;
 }

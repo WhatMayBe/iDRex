@@ -31,7 +31,7 @@ The output buffer holds a single frame plus up to 1 KiB of control messages. A w
 | Hook | Responsibility |
 | --- | --- |
 | `DG_Init` | Enter terminal mode, create the renderer, and initialize input, status, and the monotonic clock. |
-| `DG_DrawFrame` | Poll input, handle resizing, check the frame deadline, render, and publish timing, title, and status information. |
+| `DG_DrawFrame` | Poll input, handle resizing, and render when a frame is due. Check adaptive pacing, publish timings, and update the title and status even between frames. |
 | `DG_SleepMs` | Use the engine's existing sleep budget to drain pending bytes, then sleep for the remainder. |
 | `DG_GetTicksMs` | Return milliseconds since initialization. |
 | `DG_GetKey` | Poll input and translate the next queued key using the current gameplay or text-entry state. |

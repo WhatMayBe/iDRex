@@ -23,7 +23,7 @@ Because `idrex` speaks standard terminal escape sequences over a POSIX PTY, it n
 | Game integration | [doomgeneric_rex.c](../src/doomgeneric_rex.c) implements the six platform hooks, handles command-line options, and starts optional audio. [rex_args.h](../src/rex_args.h) validates numbers for all three binaries. |
 | Data and saves | [rex_wad.c](../src/rex_wad.c) resolves games and ordered mods on the session host. [rex_saves.c](../src/rex_saves.c) selects slots by loaded content and commits saves atomically. |
 | Terminal | [rex_tty.c](../src/rex_tty.c) owns `/dev/tty`, raw mode, atomic frame ordering, telemetry isolation, and restoration. |
-| Video | [frame_pacer.h](../src/frame_pacer.h) keeps frame deadlines. [kitty_gfx.c](../src/kitty_gfx.c) skips duplicates, fits the image to a centered 4∶3 rectangle, and sends Kitty Graphics or ANSI half blocks. |
+| Video | [frame_pacer.h](../src/frame_pacer.h) keeps frame deadlines. [video_rate.c](../src/video_rate.c) adjusts the target and compression in adaptive mode. [kitty_gfx.c](../src/kitty_gfx.c) skips duplicates, fits the image to a centered 4∶3 rectangle, and sends Kitty Graphics or ANSI half blocks. |
 | Input | [kitty_input.c](../src/kitty_input.c) tracks physical keys and translates them for movement, menus, and text entry. |
 | Status and diagnostics | [rex_status.c](../src/rex_status.c) reports OSC 7501 program status. [rex_gfx_bench.c](../src/rex_gfx_bench.c) exercises the same keyboard, graphics, and terminal code without game data. |
 | Audio | [rex_sound.c](../src/rex_sound.c) mixes sound effects on a separate thread. [rex_audio_srv.c](../src/rex_audio_srv.c) streams them over loopback to [CoreAudio](../src/idrex_audio.c) or the [embedded browser player](../web/player.html). |

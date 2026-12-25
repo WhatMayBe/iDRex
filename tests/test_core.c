@@ -5,6 +5,7 @@
 #include "kitty_gfx.h"
 #include "kitty_input.h"
 #include "rex_tty.h"
+#include "video_rate.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@ static char wire[256 * 1024];
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; \
 } } while (0)
 
+int rex_tty_log_enabled(void) { return 0; }
 int rex_tty_fd(void) { return fds[0]; }
 uint64_t rex_tty_now_ms(void) { return now; }
 int rex_tty_can_write(void) { return writable; }
@@ -227,6 +229,78 @@ static void test_pacing(void) {
     }
 }
 
+static void test_video_rate(void) {
+    video_rate_t r = video_rate_init(35, 1, 0);
+    kitty_gfx_interval_t slow = {.sent = 16, .dropped = 100, .encode_us = 16000, .write_us = 928000};
+    kitty_gfx_interval_t normal = {.sent = 35, .dropped = 6, .encode_us = 42000, .write_us = 210000};
+    kitty_gfx_interval_t idle = {.skipped = 500};
+    kitty_gfx_interval_t blocked = {.dropped = 25};
+    video_rate_observe(&r, &normal, 1);
+    CHECK(r.fps == 35 && r.zlib_level == 1);
+    kitty_gfx_interval_t busy = {.sent = 7, .dropped = 3, .encode_us = 7000, .write_us = 210000};
+    video_rate_observe(&r, &busy, 0.25);
+    CHECK(r.fps == 35 && r.zlib_level == 3);
+    video_rate_observe(&r, &busy, 0.25);
+    CHECK(r.fps < 35);
+    r = video_rate_init(35, 1, 0);
+    video_rate_observe(&r, &slow, 1);
+    CHECK(r.fps < 17 && r.fps >= 12 && r.zlib_level == 3);
+    int lower = r.fps;
+    for (int i = 0; i < 5; ++i) video_rate_observe(&r, &idle, 1);
+    CHECK(r.fps == lower);
+    video_rate_observe(&r, &normal, 0.25);
+    CHECK(r.fps == lower);
+    video_rate_observe(&r, &normal, 0.5);
+    CHECK(r.fps > lower);
+    for (int i = 0; i < 12; ++i) video_rate_observe(&r, &normal, 1);
+    CHECK(r.fps == 35);
+    normal.write_us = 7000;
+    video_rate_observe(&r, &normal, 1);
+    CHECK(r.zlib_level == 1);
+
+    /* A busy encoder shouldn't be asked to compress harder. */
+    video_rate_observe(&r, &slow, 1);
+    kitty_gfx_interval_t cpu = {.sent = 12, .encode_us = 240000, .write_us = 12000};
+    video_rate_observe(&r, &cpu, 1);
+    CHECK(r.zlib_level == 1);
+    video_rate_observe(&r, &slow, 1);
+    CHECK(r.zlib_level == 1);
+    for (int i = 0; i < 8; ++i) video_rate_observe(&r, &blocked, 1);
+    CHECK(r.fps == 4);
+    kitty_gfx_interval_t recovered = {.sent = 4, .encode_us = 8000, .write_us = 4000};
+    video_rate_observe(&r, &recovered, 1);
+    CHECK(r.fps == 35 && r.zlib_level == 1);
+
+    r = video_rate_init(2, 0, 0);
+    video_rate_observe(&r, &blocked, 1);
+    CHECK(r.fps == 2);
+    for (int i = 0; i < 6; ++i) video_rate_observe(&r, &normal, 1);
+    CHECK(r.fps == 2 && r.zlib_level == 0);
+    r = video_rate_init(25, 0, 0);
+    video_rate_observe(&r, &slow, 1);
+    CHECK(r.fps < 25 && !r.zlib_level);
+
+    /* A stall expires after one second. Polling does not consume the
+     * telemetry counters, and retiming retains the half-frame deadline. */
+    kitty_gfx_config_t cfg = {1, 1, 1, 0};
+    kitty_gfx_renderer_t *gfx = kitty_gfx_create(&cfg);
+    uint32_t pixel = 0;
+    rex_tty_size_t sz = {80, 24, 0, 0};
+    r = video_rate_init(35, 1, 0);
+    frame_pacer_t p = {.next = 35500};
+    writable = 0;
+    CHECK(kitty_gfx_draw_frame(gfx, &pixel, &sz, 0) == 0);
+    writable = 1;
+    video_rate_poll(&r, 999, &p, gfx);
+    CHECK(r.fps == 35);
+    video_rate_poll(&r, 1000, &p, gfx);
+    CHECK(r.fps == 17 && p.next == 17500);
+    CHECK(kitty_gfx_take_interval(gfx).dropped == 1);
+    video_rate_poll(&r, 2000, &p, gfx);
+    CHECK(r.fps == 17);
+    kitty_gfx_destroy(gfx);
+}
+
 static void test_resize(int halfblock) {
     kitty_gfx_config_t cfg = {2, 2, 1, halfblock};
     kitty_gfx_renderer_t *r = kitty_gfx_create(&cfg);
@@ -244,6 +318,15 @@ static void test_resize(int halfblock) {
     CHECK(kitty_gfx_draw_frame(r, pixels, &resized, 0) == 0);
     kitty_gfx_interval_t iv = kitty_gfx_take_interval(r);
     CHECK(iv.sent == 2 && iv.skipped == 2 && iv.dropped == 1);
+    uint32_t changed[] = {0xFF000000U, 23, 42, 100};
+    CHECK(kitty_gfx_draw_frame(r, changed, &resized, 0) == 0);
+    changed[3]++;
+    writable = 0;
+    CHECK(kitty_gfx_draw_frame(r, changed, &resized, 0) == 0);
+    writable = 1;
+    CHECK(kitty_gfx_draw_frame(r, pixels, &resized, 0) == 0);
+    CHECK(kitty_gfx_draw_frame(r, changed, &resized, 0) == 1);
+    CHECK(kitty_gfx_draw_frame(r, changed, &resized, 0) == 0);
     kitty_gfx_destroy(r);
 }
 
@@ -253,6 +336,7 @@ int main(void) {
     test_text();
     test_automap();
     test_pacing();
+    test_video_rate();
     test_jitter();
     test_resize(0);
     test_resize(1);

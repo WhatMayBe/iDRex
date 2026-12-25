@@ -81,6 +81,18 @@ actions.idrex({ origin = "api", client_id = "command" }, { wad = "doom2.wad" })
 assert(queued == 0)
 actions.idrex({ origin = "palette", server = "remote" }, { wad = "doom2.wad" })
 assert(queued == 1)
+local direct = { client_id = "direct", origin = "palette" }
+local client = { client_id = "direct", info = { platform = "ios" } }
+rex.call = function() return { clients = { client } } end
+actions.idrex(direct, { wad = "game.wad" })
+assert(launched.options.command[8] == "--adaptive")
+client.info = { platform = "macos" }
+for _, transport in ipairs({ "tcp", "tailscale", "pairing", "unix", "named_pipe", "unknown" }) do
+  client.principal = { transport = transport }
+  actions.idrex(direct, { wad = "game.wad" })
+  local remote = transport == "tcp" or transport == "tailscale" or transport == "pairing"
+  assert((launched.options.command[8] == "--adaptive") == remote)
+end
 rex.client, rex.call = nil, nil
 
 local original_open = io.open
@@ -94,14 +106,24 @@ assert(launched.options.command[10] == supervisor[9])
 supervisor = nil
 rex.exec.start = nil
 actions.idrex_audio(ctx, {wad = "doom2.wad"})
-assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0")
+assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0 --adaptive")
 rex.exec.start = capture_supervisor
 actions.idrex_audio(ctx, {wad = "doom2.wad", browser = true})
-assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0")
+assert(not supervisor and table.concat(launched.options.command, " ", 8) == "--audio-open --audio-pcm-port 0 --adaptive")
 io.open = original_open
 
 actions.idrex(ctx, {wad = "game.wad", pwad = "a.wad, b c.wad", logs = true})
 command = launched.game.options.command
 assert(command[6] == launched.log.options.command[6])
 assert(command[8] == "-file" and command[9] == "a.wad" and command[10] == "b c.wad")
+assert(command[#command] == "--adaptive")
+actions.idrex({}, { wad = "game.wad" })
+assert(#launched.options.command == 7)
+actions.idrex(ctx, { wad = "game.wad", adaptive = false })
+assert(#launched.options.command == 7)
+actions.idrex({}, { wad = "game.wad", fps = 20, adaptive = true })
+assert(table.concat(launched.options.command, " ", 8) == "--fps 20 --adaptive")
+actions.idrex_bench(ctx, { adaptive = true, fps = 24, no_zlib = true })
+assert(table.concat(launched.game.options.command, " ", 8) == "--fps 24 --adaptive --no-zlib")
+assert(not pcall(actions.idrex_bench, ctx, { adaptive = true, burst = 3 }))
 print("Rex launcher tests passed")

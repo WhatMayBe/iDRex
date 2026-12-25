@@ -174,15 +174,33 @@ if [ "$1" = "--list-wads" ]; then
   esac
 fi
 
-if [ "$bin" = "idrex" ]; then
+if [ "$bin" != "__log__" ]; then
   wants_audio=0
-  for a in "$@"; do
+  adaptive=0
+  for a do
     case "$a" in
       --audio|--audio-open|--audio-pcm-port|--audio-ws-port) wants_audio=1 ;;
+      --adaptive) adaptive=1 ;;
     esac
   done
-  if [ "$wants_audio" = "1" ]; then
-    help_out="$("$exe" --rex-help 2>&1 || true)"
+  if [ "$adaptive" = 1 ] || [ "$wants_audio" = 1 ]; then
+    help_flag=--rex-help
+    if [ "$bin" = "rex_gfx_bench" ]; then help_flag=--help; fi
+    help_out="$("$exe" "$help_flag" 2>&1 || true)"
+  fi
+  # A newer client can launch an older server at its original fixed cap.
+  if [ "$adaptive" = 1 ]; then
+    case "$help_out" in
+      *--adaptive*) ;;
+      *)
+        for a do
+          shift
+          if [ "$a" != "--adaptive" ]; then set -- "$@" "$a"; fi
+        done
+        ;;
+    esac
+  fi
+  if [ "$wants_audio" = 1 ]; then
     case "$help_out" in
       *--audio*) ;;
       *)
@@ -324,6 +342,17 @@ local function find_client(ctx)
   for _, client in ipairs(res.clients) do
     if client.client_id == ctx.client_id then return client end
   end
+end
+
+local function is_remote_client(ctx)
+  if ctx and ctx.server and ctx.server ~= "" then return true end
+  -- Direct clients such as iOS run the action on the game host. In that
+  -- case Rex leaves ctx.server unset and reports the connection on the client.
+  local client = find_client(ctx)
+  if not client then return false end
+  if type(client.info) == "table" and client.info.platform == "ios" then return true end
+  local transport = type(client.principal) == "table" and client.principal.transport
+  return transport == "tcp" or transport == "tailscale" or transport == "pairing"
 end
 
 local function focus_new_window(ctx, win)
@@ -639,6 +668,11 @@ local function run_idrex_play(ctx, args)
     end
   end
 
+  -- A manual fps stays fixed unless the caller also opts into adaptation.
+  local adaptive = args.adaptive
+  if adaptive == nil then adaptive = args.fps == nil and is_remote_client(ctx) end
+  if adaptive then table.insert(extra, "--adaptive") end
+
   local run_dir = args.logs and make_run_dir() or ""
   local game_block = shell_block(make_launch_command("idrex", run_dir, wad, extra))
 
@@ -679,6 +713,7 @@ rex.action{
     pwad       = "string?",
     save_dir   = "string?",
     fps        = "integer?",
+    adaptive   = "boolean?",
     logs       = "boolean?",
     audio      = "boolean?",
     audio_open = "boolean?",
@@ -699,6 +734,7 @@ rex.action{
     pwad    = "string?",
     save_dir = "string?",
     fps     = "integer?",
+    adaptive = "boolean?",
     logs    = "boolean?",
     browser = "boolean?",
   },
@@ -725,6 +761,7 @@ rex.action{
   args        = {
     burst     = "integer?",
     fps       = "integer?",
+    adaptive  = "boolean?",
     halfblock = "boolean?",
     no_zlib   = "boolean?",
   },
@@ -737,6 +774,10 @@ rex.action{
     if args.fps ~= nil then
       table.insert(extra, "--fps")
       table.insert(extra, tostring(args.fps))
+    end
+    if args.adaptive then
+      if args.burst ~= nil then error("Adaptive rendering needs a paced benchmark.", 0) end
+      table.insert(extra, "--adaptive")
     end
     if args.halfblock then
       table.insert(extra, "--halfblock")

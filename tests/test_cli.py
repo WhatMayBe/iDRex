@@ -69,7 +69,7 @@ class CommandLineTests(unittest.TestCase):
             ("idrex", "--audio-pcm-port", "65536"), ("idrex", "--audio-ws-port", "-1"),
             ("idrex", "--audio-open", "--audio-ws-port", "0"),
             ("rex_gfx_bench", "--fps", "0"), ("rex_gfx_bench", "--duration", "NaN"),
-            ("rex_gfx_bench", "--burst", "abc"),
+            ("rex_gfx_bench", "--burst", "abc"), ("rex_gfx_bench", "--adaptive", "--burst"),
         ]
         if (ROOT / "idrex_audio").exists():
             cases.extend([("idrex_audio", "--connect-timeout", "inf"),

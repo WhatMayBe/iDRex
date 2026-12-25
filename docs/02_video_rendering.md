@@ -1,6 +1,6 @@
 # Video Rendering Pipeline
 
-`idrex` renders native `320×200` Doom frames (`fb_scaling=1`) into Rex via the Kitty Graphics Protocol, letting `libghostty` handle GPU scaling and compositing. All rendering lives in [`../src/kitty_gfx.c`](../src/kitty_gfx.c) with zero external dependencies beyond `zlib`.
+`idrex` renders native `320×200` Doom frames (`fb_scaling=1`) into Rex via the Kitty Graphics Protocol, letting `libghostty` handle GPU scaling and compositing. [kitty_gfx.c](../src/kitty_gfx.c) formats the frames and [video_rate.c](../src/video_rate.c) controls the optional adaptive pacing and compression.
 
 ## 1. End-to-End Pipeline
 
@@ -9,15 +9,15 @@
 ```text
 DG_ScreenBuffer (320×200, 0x00RRGGBB, 256 KB)
    │
-   ▼  pack RGB (drop unused alpha byte)
-RGB24 buffer (192,000 B / 187.5 KB)
+   ├─▶ Same visible pixels as last accepted frame? ──▶ skip (unless resizing)
    │
-   ├─▶ FNV-1a 64-bit hash ──▶ match prev_hash? ──▶ skip (return 0)
+   ├─▶ Frame pending or PTY full? ──▶ drop and retry on a later draw
    │
-   ├─▶ rex_tty_can_write() ──▶ PTY full?       ──▶ drop (return 0)
+   ▼  pack RGB (drop unused high byte)
+RGB24 buffer (192,000 B / 187.5 KiB)
    │
    ▼  [kitty mode]                             ▼  [--halfblock mode]
-compress2(..., Z_BEST_SPEED)                24-bit ANSI FG/BG + '▀' (U+2580)
+compress2(..., level 1 or 3)                24-bit ANSI FG/BG + '▀' (U+2580)
 (only if zlib shrinks payload; o=z)         with per-row color delta suppression
    │                                           │
    ▼                                           │
@@ -38,8 +38,9 @@ base64 encode (no line wrap, '=' padded)       │
 
 | Buffer | Capacity | Purpose |
 |---|---|---|
-| `rgb24_buf` | `width × height × 3` (`192,000 B`) | Packed RGB24 pixels and FNV-1a hash input |
-| `z_buf` | `compressBound(rgb24_len)` | `zlib` (`Z_BEST_SPEED`) output buffer |
+| `previous_pixels` | `width × height × 4` (`256,000 B`) | Exact copy of the last accepted framebuffer |
+| `rgb24_buf` | `width × height × 3` (`192,000 B`) | Packed RGB24 pixels |
+| `z_buf` | `compressBound(rgb24_len)` | `zlib` output buffer |
 | `b64_buf` | `((max_payload + 2) / 3) × 4 + 4` | Base64-encoded payload (reused across frames) |
 | `out_buf` | `b64_cap + num_chunks × 32 + 4096` | Final wire buffer including DEC 2026 and APC framing |
 
@@ -93,10 +94,20 @@ Classic Doom's `320×200` framebuffer was designed for a `4:3` CRT (non-square `
 
 Doom can draw the previous tick immediately before drawing a new one. The game allows 10 ms of phase tolerance at up to 35 fps and commits a deadline only when the renderer accepts a frame. The benchmark uses the same clock with no game-tick adjustment.
 
-1. The renderer packs RGB24 and compares the FNV-1a hash against the last accepted frame. Duplicates increment `skipped`. A pending resize bypasses this check.
-2. If another frame is in flight or the terminal cannot accept bytes, the draw increments `dropped`. A dropped resize retains the clear-and-redraw request.
+1. The renderer compares the visible RGB bits of each source pixel against the last accepted frame and stops at the first difference. Identical frames increment `skipped` and avoid packing and compression. A pending resize bypasses this check.
+2. If another frame is in flight or the terminal cannot accept bytes, the draw increments `dropped`. A dropped resize retains the clear-and-redraw request. The renderer packs RGB24 only after these checks and updates its comparison buffer only after a successful submission.
 3. A successful submission copies the whole encoded frame to [rex_tty.c](../src/rex_tty.c). The writer preserves the offset of a partial write, resumes on subsequent polls and existing engine sleeps, and serializes control messages behind it.
 4. Only the final byte of the frame advances `sent` and the byte counters. Terminal delivery time includes any pauses caused by a full PTY.
+
+### Adaptive pacing
+
+With `--adaptive`, [video_rate.c](../src/video_rate.c) samples the time spent encoding frames and writing them to the terminal. The game starts at the lower of 35 fps and the user’s `--fps` setting. The benchmark starts at its requested rate. Each sample spans at least 250 ms and three completed frames, with a one-second timeout for slow or stalled output. The controller reads cumulative counters so sampling leaves the one-second telemetry intact.
+
+- When writes dominate, the controller can raise zlib from level 1 to 3. If encoding becomes expensive, it returns to level 1 and waits five seconds of active output before trying again. Raw and half-block modes only change pacing.
+- When delivery falls behind, the controller estimates a rate that uses about 85% of the available frame time. A full interval of rejected attempts with no deliveries halves the target. The floor is 4 fps or a lower user cap. A static screen alone leaves the target unchanged.
+- The controller probes upward after two seconds of spare capacity, or after 750 ms when the current rate is well below the ceiling and delivery is fast. A sample with enough headroom for the original ceiling can restore it immediately. Changing rates preserves the fraction of time left until the next frame.
+
+The measurements end at the game host's PTY. A remote client can still have a backlog after the host accepts the frame. A lower explicit `--fps` cap can help in that case.
 
 ## 7. `--halfblock` Fallback Mode
 
@@ -113,20 +124,44 @@ Passing `--halfblock` switches to pure ANSI text rendering for terminals without
 
 | Field (`kitty_gfx_interval_t`) | Meaning |
 |---|---|
-| `sent` / `skipped` / `dropped` | Frames transmitted, FNV-1a skipped, or backpressure-dropped this interval |
+| `sent` / `skipped` / `dropped` | Completed frames, duplicate draws, and draw attempts rejected by backpressure |
 | `payload_bytes` / `wire_bytes` | Post-`zlib` (or raw) payload bytes and final escaped PTY bytes |
-| `encode_us` | Monotonic (`CLOCK_MONOTONIC`) time for pack + hash + `zlib` + base64/ANSI |
+| `encode_us` | Monotonic (`CLOCK_MONOTONIC`) time for comparison, RGB packing, `zlib`, and base64 or ANSI formatting |
 | `write_us` | Elapsed time from submission until the final byte reaches `/dev/tty` |
 | `max_frame_us` | Worst single-frame total (`encode_us + write_us`) in the interval |
 
-When `stderr` is redirected (`rex_tty_log_enabled()`), both [`../src/rex_gfx_bench.c`](../src/rex_gfx_bench.c) and [`../src/doomgeneric_rex.c`](../src/doomgeneric_rex.c) emit one line per second:
+When `stderr` is redirected (`rex_tty_log_enabled()`), both [`../src/rex_gfx_bench.c`](../src/rex_gfx_bench.c) and [`../src/doomgeneric_rex.c`](../src/doomgeneric_rex.c) report once per second. Adaptive sessions also log the current frame target, ceiling, and compression level. A level of zero means compression is disabled.
 
 ```text
+[video] adaptive target=... cap=... zlib=...
 [idrex] fps=... sent=... skip=... drop=... wire=...KB (...KB/s) enc=...ms wr=...ms max=...ms
 [bench] fps=... sent=... skip=... drop=... wire=...KB (...KB/s) enc=...ms wr=...ms max=...ms
 ```
 
 At exit, `rex_gfx_bench` also prints `[bench] SUMMARY ...` with `avg_fps`, `avg_payload`, `avg_wire`, `throughput` (MB/s), `avg_enc`, `avg_wr`, and `max`.
+
+### Measuring recovery
+
+Run these commands from the checkout. The benchmark can run with `--adaptive` or `--burst`. Burst mode bypasses pacing.
+
+```sh
+make -j4
+./scripts/fetch_deps.sh --freedoom-only
+python3 -B tests/measure_video.py --seconds 9 --recovery 4 --kib 768
+```
+
+The paired test starts Freedoom Phase 1 E1M1 twice with monsters and sound disabled. Each run holds the turn key and gives the opening transition two seconds to finish. Use `--warmup 0` to include the transition. A disposable PTY reader then limits throughput and finally drains freely. The `Limited` and `Recovery` lines count completed frames and all bytes read in those two phases. The first run uses fixed pacing, and the second enables adaptation with the same ceiling. Compare delivered fps, wire bytes per frame, encode time, write time, and the return to the original target. `drop` counts rejected draw attempts, which can include multiple retries within one game tick. The test checks that each synchronized update closes.
+
+These sample results come from one pair per limit on an Apple M1 Max running macOS 27.0, built with Apple Clang 21 at `-O2` and the pinned engine and game data. Each pair used the settings above and a 35 fps ceiling. The first number in each cell is fixed pacing, and the second is adaptive.
+
+| PTY limit (KiB/s) | Received during limit (KiB/s) | FPS during limit | FPS over four seconds of recovery |
+| ---: | ---: | ---: | ---: |
+| 512 | 454 / 395 | 8.4 / 8.7 | 35.2 / 32.7 |
+| 768 | 622 / 547 | 11.7 / 12.1 | 35.1 / 32.5 |
+| 1,250 | 935 / 800 | 17.4 / 17.7 | 35.2 / 34.2 |
+| 2,200 | 1,798 / 1,482 | 33.7 / 32.7 | 35.1 / 35.0 |
+
+Adaptive mode transferred fewer bytes at each limit. It delivered one less frame per second at the highest limit and took time to return to 35 fps after the reader sped up. A frame already in flight can finish during recovery, so short windows can slightly exceed the cap. These results measure local PTY delivery. Actual remote display latency depends on the tunnel and the client.
 
 ## 9. Historical Rex 1.0.1 benchmarks
 
