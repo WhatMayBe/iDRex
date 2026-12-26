@@ -18,6 +18,13 @@ COMMON_OBJS  := $(patsubst src/%.c,$(OBJDIR)/src/%.o,$(COMMON_SRCS))
 BENCH_OBJ    := $(OBJDIR)/src/rex_gfx_bench.o
 DOOM_REX_OBJ := $(OBJDIR)/src/doomgeneric_rex.o $(OBJDIR)/src/rex_sound.o $(OBJDIR)/src/rex_audio_srv.o
 
+# idrex-block: the optional Rex 1.1 block plugin (`make block`). It never
+# links doomgeneric; it runs idrex as a separate process. Only it uses cJSON.
+CJSON_DIR    := third_party/cJSON
+CJSON_OBJ    := $(OBJDIR)/cjson/cJSON.o
+BLOCK_OBJS   := $(OBJDIR)/src/rex_block_plugin.o $(OBJDIR)/src/rex_block_proto.o \
+                $(OBJDIR)/src/rex_block_pty.o
+
 # Non-SDL upstream doomgeneric sources (omitting doomgeneric_xlib.c).
 DOOM_OBJS_NAMES := \
 	dummy.o am_map.o doomdef.o doomstat.o dstrings.o d_event.o d_items.o \
@@ -38,6 +45,13 @@ DOOM_OBJS := $(addprefix $(OBJDIR)/doom/,$(DOOM_OBJS_NAMES))
 FREE_WADS := doom1.wad freedoom1.wad freedoom2.wad freedm.wad hacx.wad
 
 UNAME_S := $(shell uname -s)
+# forkpty() is in libc on macOS and in libutil on Linux.
+ifeq ($(UNAME_S),Darwin)
+BLOCK_LIBS :=
+else
+BLOCK_LIBS := -lutil
+endif
+
 ifeq ($(UNAME_S),Darwin)
 AUDIO_CLIENT_TARGET := idrex_audio
 AUDIO_CLIENT_OBJ    := $(OBJDIR)/src/idrex_audio.o
@@ -46,7 +60,7 @@ else
 AUDIO_CLIENT_TARGET :=
 endif
 
-SRC_OBJS := $(COMMON_OBJS) $(BENCH_OBJ) $(DOOM_REX_OBJ) $(AUDIO_CLIENT_OBJ)
+SRC_OBJS := $(COMMON_OBJS) $(BENCH_OBJ) $(DOOM_REX_OBJ) $(AUDIO_CLIENT_OBJ) $(BLOCK_OBJS)
 SRC_DEPS := $(SRC_OBJS:.o=.d)
 
 .PHONY: all deps install update uninstall clean
@@ -114,6 +128,79 @@ $(OBJDIR)/src $(OBJDIR)/doom:
 	mkdir -p $@
 
 clean:
-	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex_audio
+	rm -rf $(OBJDIR) rex_gfx_bench idrex idrex-block idrex_audio
 
 -include $(SRC_DEPS)
+
+# --- idrex-block: optional Rex 1.1 block plugin ------------------------------
+# Not part of `all`/`install`. `make block` builds it (fetching cJSON on first
+# use) and `make install-block` installs it with its Rex config entry.
+.PHONY: block install-block uninstall-block
+
+block: idrex idrex-block
+
+$(CJSON_DIR)/cJSON.c:
+	./scripts/fetch_block_deps.sh
+
+$(BLOCK_OBJS): CFLAGS += -I$(CJSON_DIR)
+$(BLOCK_OBJS): | $(CJSON_DIR)/cJSON.c
+
+idrex-block: $(BLOCK_OBJS) $(CJSON_OBJ)
+	@echo "[link] $@"
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@ $(BLOCK_LIBS)
+
+$(OBJDIR)/cjson/%.o: $(CJSON_DIR)/%.c | $(OBJDIR)/cjson
+	@echo "[cc] $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJDIR)/cjson:
+	mkdir -p $@
+
+install-block: install idrex-block
+	install -m 755 idrex-block "$(BINDIR)/"
+	sed 's|@BINDIR@|$(BINDIR)|g' rex/idrex-block.lua > "$(REX_CONFIG_DIR)/idrex-block.lua"
+	chmod 644 "$(REX_CONFIG_DIR)/idrex-block.lua"
+	@echo ""
+	@echo "[install] Installed idrex-block to $(BINDIR)"
+	@echo "[install] Installed Rex block plugin entry to $(REX_CONFIG_DIR)/idrex-block.lua"
+	@echo ""
+	@echo "Enable on the machine whose Rex server runs the game (Rex 1.1+):"
+	@echo "  echo 'require(\"idrex-block\")' >> $(REX_CONFIG_DIR)/init.lua"
+	@echo "  rex config reload"
+
+uninstall-block:
+	rm -f "$(BINDIR)/idrex-block" "$(REX_CONFIG_DIR)/idrex-block.lua"
+
+# `make block-server` runs a foreground Rex server on ./state/rex.sock that
+# loads ./idrex-block. In another shell, `make block-client` creates a Doom
+# block there and prints its screen.
+DEV_STATE  := $(CURDIR)/state
+DEV_SOCKET := $(DEV_STATE)/rex.sock
+DEV_SERVER := unix://$(DEV_SOCKET)
+REX        ?= rex
+
+.PHONY: block-server block-client block-test
+
+block-server: idrex-block
+	@mkdir -p $(DEV_STATE)
+	@rm -f $(DEV_SOCKET)
+	$(REX) server run --listen $(DEV_SERVER) --state-dir $(DEV_STATE) --config $(CURDIR)/rex/dev-init.lua
+
+block-client:
+	@test -S $(DEV_SOCKET) || { echo "No socket at $(DEV_SOCKET); run 'make block-server' first."; exit 1; }
+	@SID=$$($(REX) -S $(DEV_SERVER) api call session.create '{}' \
+	       | python3 -c "import json,sys; print(json.load(sys.stdin)['session_id'])"); \
+	BID=$$($(REX) -S $(DEV_SERVER) api call session.new_window \
+	       "{\"session_id\":\"$$SID\",\"layout\":{\"block\":{\"flavor\":\"io.github.whatmaybe.idrex.doom\",\"options\":{\"wad\":\"freedoom1.wad\"}}}}" \
+	       | python3 -c "import json,sys; print(json.load(sys.stdin)['block_ids'][0])"); \
+	echo "session: $$SID"; \
+	echo "block:   $$BID"; \
+	$(REX) -S $(DEV_SERVER) block call -b "$$BID" resize '{"columns":100,"rows":30}' > /dev/null; \
+	sleep 1; \
+	$(REX) -S $(DEV_SERVER) block call -b "$$BID" format '{}' \
+	       | python3 -c "import json,sys; print(json.load(sys.stdin)['content'])"
+
+# End-to-end checks: two blocks, pause/resume on window switch, exit and
+# restart prompt, close, full server restart, clean shutdown.
+block-test: idrex idrex-block
+	./scripts/test_block_plugin.sh
