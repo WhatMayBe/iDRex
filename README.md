@@ -54,6 +54,18 @@ Fetches `ozkl/doomgeneric` and free IWADs (`doom1.wad`, `freedoom1.wad`, `freedo
 
 Flags: `--fps N` (default `35`), `--halfblock` (24-bit ANSI fallback), `--no-zlib`, `--no-status`, `--audio`, `--audio-open`, `--rex-help`. Drop extra IWADs (`doom.wad`, `doom2.wad`, `tnt.wad`, `plutonia.wad`) or PWADs into `~/.local/share/idrex/wads/` (or `pwads/`) on the server and they appear in **`iDRex: Play…`**.
 
+### 4. (Optional, Rex 1.1+) Play in a Rex block
+
+`idrex-block` is an optional Rex block plugin that makes Doom a block type of its own (`io.github.whatmaybe.idrex.doom`), with saved options and saves per block. It is not built by default; on the machine whose Rex server runs the game:
+
+```sh
+make install-block   # builds it (fetching cJSON on first use) and installs it
+echo 'require("idrex-block")' >> ~/.config/rex/init.lua
+rex config reload
+```
+
+Then pick **`iDRex: Play in Block…`** from the Command Palette, run `rex do idrex_block wad=freedoom1.wad`, or split the focused pane with `rex block new io.github.whatmaybe.idrex.doom '{"wad":"freedoom1.wad"}'`. The palette lists the actions of the Mac you're using, so if the game runs on a remote Rex server, that Mac also needs `idrex.lua` and `require("idrex")` (step 2); the plugin itself only needs to be on the server. Details: [`docs/05_block_plugin.md`](docs/05_block_plugin.md).
+
 ## Audio (Experimental)
 
 Opt-in 22.05 kHz stereo sound-effects mixer built directly into `idrex` (no external audio libraries needed) and streamed out-of-band over Rex's tunnel (`com.superlogical.tunnel`). **`iDRex: Play with Audio…`** automatically uses the native macOS CoreAudio receiver (`idrex_audio`) on Mac—auto-forwarding remote servers and cleaning up both receiver and tunnel on exit—and falls back to the browser `AudioWorklet` player on iOS or clients without `idrex_audio`.

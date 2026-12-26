@@ -1,6 +1,7 @@
 build/
 rex_gfx_bench
 idrex
+idrex-block
 idrex_audio
 *.log
 third_party/
@@ -8,3 +9,4 @@ wads/
 .DS_Store
 .default.cfg
 .savegame/
+state/

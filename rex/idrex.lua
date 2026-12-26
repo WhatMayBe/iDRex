@@ -658,7 +658,10 @@ local function start_native_audio_supervisor(audio_bin, local_port, ctx, remote_
   return h ~= nil
 end
 
-local function run_idrex_play(ctx, args)
+-- Resolve which game to run from the action args, asking with rex.ui.pick
+-- when several WADs are installed. Returns (wad, pwad_list, title), or nil
+-- if the user cancelled a picker.
+local function pick_game(ctx, args)
   local wad = args.wad
   local pwad = args.pwad
   local wads_by_id = {}
@@ -682,7 +685,7 @@ local function run_idrex_play(ctx, args)
         placeholder = "Filter games (WADs / PWADs)",
         items       = items,
       }
-      if picked == nil then return end
+      if picked == nil then return nil end
 
       local chosen = wads_by_id[picked]
       if chosen and chosen.is_pwad then
@@ -712,7 +715,7 @@ local function run_idrex_play(ctx, args)
           placeholder = "Choose base IWAD (or auto-detect)",
           items       = base_items,
         }
-        if base == nil then return end
+        if base == nil then return nil end
         if base == "__auto__" then
           -- Let idrex inspect the 4-byte header: run standalone if IWAD,
           -- or auto-promote to -file with a matching non-shareware base IWAD.
@@ -746,6 +749,13 @@ local function run_idrex_play(ctx, args)
     local fname = wad:match("([^/]+)$") or wad
     chosen_title = friendly_titles[fname:lower()] or fname
   end
+
+  return wad or "", pwad_list, chosen_title
+end
+
+local function run_idrex_play(ctx, args)
+  local wad, pwad_list = pick_game(ctx, args)
+  if wad == nil then return end
 
   local extra = {}
   if args.fps ~= nil then
@@ -861,6 +871,51 @@ rex.action{
       opts.audio_auto = true
     end
     return run_idrex_play(ctx, opts)
+  end,
+}
+
+-- Doom as a Rex block: needs the idrex-block plugin on the session's server
+-- (`make install`, then `require("idrex-block")` in that server's init.lua).
+local IDREX_BLOCK_FLAVOR = "io.github.whatmaybe.idrex.doom"
+
+local function run_idrex_block(ctx, args)
+  local wad, pwad_list = pick_game(ctx, args)
+  if wad == nil then return end
+
+  local options = {}
+  if wad ~= "" then options.wad = wad end
+  if #pwad_list > 0 then options.pwads = pwad_list end
+  if args.fps ~= nil then options.fps = args.fps end
+  if args.halfblock then options.halfblock = true end
+
+  local win, err = rex.session.new_window{
+    focus  = true,
+    layout = rex.layout.block{ flavor = IDREX_BLOCK_FLAVOR, options = options },
+  }
+  if err ~= nil then
+    error("Could not create a Doom block (" .. tostring(err) .. "). " ..
+          "Is the idrex-block plugin loaded? Run `make install`, add " ..
+          "require(\"idrex-block\") to init.lua on the Rex server, and " ..
+          "run `rex config reload`.", 0)
+  end
+  focus_new_window(ctx, win)
+  return { window_id = win.window_id, block_ids = win.block_ids }
+end
+
+rex.action{
+  name        = "idrex_block",
+  title       = "iDRex: Play in Block…",
+  description = "Pick a game (WAD) and play it in a Doom block (requires the idrex-block plugin)",
+  category    = "iDRex",
+  keywords    = "doom freedoom game idrex wad block plugin",
+  args        = {
+    wad       = "string?",
+    pwad      = "string?",
+    fps       = "integer?",
+    halfblock = "boolean?",
+  },
+  run = function(ctx, args)
+    return run_idrex_block(ctx, args)
   end,
 }
 
