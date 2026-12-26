@@ -23,6 +23,14 @@ GAME = ROOT / "idrex"
 BENCH = ROOT / "rex_gfx_bench"
 ENTER = b"\x1b[?1049h"
 LEAVE = b"\x1b[?1049l"
+GAME_TITLE = re.compile("\033]2;iDRex · ([^\033\a]+)\a".encode())
+
+
+def saw_title(output, summary, start=0):
+    """Match a complete OSC 2 title, allowing extra fields such as kill counts."""
+    expected = summary.encode()
+    return any(m[1] == expected or m[1].startswith(expected + " · ".encode())
+               for m in GAME_TITLE.finditer(output, start))
 
 
 def key(char):
@@ -147,6 +155,21 @@ class Terminal:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_titles_ignore_graphics_and_earlier_states(self):
+        # A Kitty frame from E1M2 contained the literal base64 substring 'Menu'.
+        playing = "\033]2;iDRex · E1M2 · 100 HP\a".encode()
+        output = bytearray(playing)
+        start = len(output)
+        output.extend(b"\033_Gm=0;PnTCUJmVMenuQsJE\033\\")
+        self.assertFalse(saw_title(output, "E1M2 · 100 HP", start))
+        self.assertFalse(saw_title(output, "E1M2 · Menu", start))
+        output.extend("\033]2;iDRex · E1M2 · Menu".encode())
+        self.assertFalse(saw_title(output, "E1M2 · Menu", start))
+        output.extend(b"\a")
+        self.assertTrue(saw_title(output, "E1M2 · Menu", start))
+        output.extend("\033]2;iDRex · E1M2 · 100 HP · 0/97\a".encode())
+        self.assertTrue(saw_title(output, "E1M2 · 100 HP", start))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -515,7 +538,7 @@ class SaveTests(unittest.TestCase):
         with Terminal(self.home, [GAME, "-file", "mod.wad", "-nosound", "-warp", 1, 1]) as t:
             t.wait(lambda: b"I_InitGraphics" in t.log.read_bytes())
             self.assertIn("renamed.wad", t.log.read_text())
-            t.wait(lambda: b"E1M1" in t.output)
+            t.wait(lambda: saw_title(t.output, "E1M1"))
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
 
@@ -661,10 +684,10 @@ class SaveTests(unittest.TestCase):
     def test_typed_level_change_keeps_mapped_letters(self):
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters", "-warp", 1, 1]
         with Terminal(self.home, args) as t:
-            t.wait(lambda: b"E1M1" in t.output and b"HP" in t.output)
+            t.wait(lambda: saw_title(t.output, "E1M1 · 100 HP"))
             t.pump(0.75)
             t.send(b"".join(key(c) for c in "idclev12"))
-            t.wait(lambda: b"E1M2" in t.output, timeout=3)
+            t.wait(lambda: saw_title(t.output, "E1M2"), timeout=3)
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
 
@@ -690,7 +713,7 @@ class SaveTests(unittest.TestCase):
         moved = self.home / "renamed.wad"
         moved.symlink_to(WADS / "freedoom1.wad")
         with Terminal(self.home, [GAME, "-iwad", moved, "-nosound", "-loadgame", "0"]) as t:
-            t.wait(lambda: b"E1M1" in t.output and b"HP" in t.output)
+            t.wait(lambda: saw_title(t.output, "E1M1 · 100 HP"))
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
         self.assertEqual(len(list((self.home / "data/idrex/saves").iterdir())), 2)
@@ -710,7 +733,7 @@ class SaveTests(unittest.TestCase):
                 self.assertFalse(list(slot.parent.glob("*.tmp.*")))
         with Terminal(self.home, [GAME, "-iwad", WADS / "freedoom1.wad",
                                   "-nosound", "-loadgame", "0"]) as t:
-            t.wait(lambda: b"E1M1" in t.output and b"HP" in t.output)
+            t.wait(lambda: saw_title(t.output, "E1M1 · 100 HP"))
             t.send(b"\x11")
             self.assertEqual(t.finish(), 0)
 
@@ -737,7 +760,7 @@ class SaveTests(unittest.TestCase):
             if failure:
                 self.assertGreater(game.finish(), 0)  # No signal, even with an empty slot
             else:
-                game.wait(lambda: "E1M1 · 100 HP".encode() in game.output)
+                game.wait(lambda: saw_title(game.output, "E1M1 · 100 HP"))
                 game.send(b"\x11")
                 self.assertEqual(game.finish(), 0)
             self.assertIn(LEAVE, game.output)
@@ -796,22 +819,24 @@ class SaveTests(unittest.TestCase):
         # after a fresh warp. Only a failed startup should exit the game.
         start = ["-loadgame", 0] if remove else ["-warp", 1, 2]
         level = "E1M1" if remove else "E1M2"
-        playing = f"{level} · 100 HP".encode()
+        playing = f"{level} · 100 HP"
         args = [GAME, "-iwad", WADS / "freedoom1.wad", "-nosound", "-nomonsters", *start, *extra]
         with Terminal(self.home, args) as game:
-            game.wait(lambda: playing in game.output)
+            game.wait(lambda: saw_title(game.output, playing))
             game.pump(0.6)
+            start_menu = len(game.output)
             game.send(b"\033[13;1:1~\033[13;1:3~")  # F3
-            game.wait(lambda: b"Menu" in game.output)
+            game.wait(lambda: saw_title(game.output, f"{level} · Menu", start_menu))
             if remove:
                 remove.unlink()
             game.send(key("\r"))
             if failure:
                 game.wait(lambda: b"Cannot load" in game.log.read_bytes())
+                resume = len(game.output)
                 game.send(key(" "))  # Acknowledge and continue the current game
-                game.wait(lambda: playing in game.output.split(b"Menu")[-1])
+                game.wait(lambda: saw_title(game.output, playing, resume))
             else:
-                game.wait(lambda: "E1M1 · 100 HP".encode() in game.output)
+                game.wait(lambda: saw_title(game.output, "E1M1 · 100 HP", start_menu))
             game.send(b"\x11")
             self.assertEqual(game.finish(), 0)
             self.assertIn(LEAVE, game.output)

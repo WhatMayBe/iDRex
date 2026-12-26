@@ -6,7 +6,7 @@ import struct
 import tempfile
 import unittest
 
-from test_runtime import ENTER, GAME, LEAVE, Terminal, WADS
+from test_runtime import ENTER, GAME, LEAVE, Terminal, WADS, saw_title
 
 
 class BundledGameTests(unittest.TestCase):
@@ -73,8 +73,9 @@ class BundledGameTests(unittest.TestCase):
             with Terminal(home, [*args, "-skill", 3, "-warp", *self.warp(level)]) as game:
                 game.wait(lambda: title in game.output and b" HP" in game.output)
                 game.pump(0.6)
+                start_menu = len(game.output)
                 game.send(b"\033[12;1:1~\033[12;1:3~")  # F2
-                game.wait(lambda: b"Menu" in game.output)
+                game.wait(lambda: saw_title(game.output, f"{level} · Menu", start_menu))
                 game.send(b"\rs\r")
                 game.wait(lambda: any(home.rglob("doomsav0.dsg")) or
                           b"Save failed" in game.log.read_bytes())
