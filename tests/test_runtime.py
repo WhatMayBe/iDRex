@@ -175,9 +175,11 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
 
-    def launch(self, binary, *extra, run_dir="", wad="", env=None):
+    def launch(self, binary, *extra, run_dir="", wad="", env=None, fake_sleep=False):
         lua = (ROOT / "rex/idrex.lua").read_text()
         launch = re.search(r"local launch_script = \[\[(.*?)\]\]", lua, re.S)[1]
+        if fake_sleep:
+            launch = 'sleep() { echo "sleep $*"; }\n' + launch
         args = ["/bin/sh", "-c", launch, "_", binary, run_dir, wad, *extra]
         return Terminal(self.home, args, log=False, env=env)
 
@@ -213,7 +215,9 @@ class RuntimeTests(unittest.TestCase):
 
                 if late:
                     fail()
-                with self.launch("__log__", run_dir=run) as log:
+                # If the game already exited, verify the polling budget directly.
+                # Scheduling 40 external sleeps can exceed the wall-clock guard.
+                with self.launch("__log__", run_dir=run, fake_sleep=late) as log:
                     if not late:
                         log.wait(lambda: (run / "log.pid").exists())
                         fail()
@@ -223,6 +227,8 @@ class RuntimeTests(unittest.TestCase):
                         log.finish()
                         self.fail("orphaned log pane")
                     self.assertEqual(log.code, 0)
+                    if late:
+                        self.assertEqual(log.output.splitlines(), [b"sleep 0.05"] * 40)
                 self.assertFalse(run.exists())
 
     def test_host_probe_uses_installed_binary(self):
